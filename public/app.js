@@ -368,6 +368,8 @@ async function dash() {
 
   const news = `<h3 class="sect">Latest announcements</h3>${annCards(d.announcements)}`;
 
+  if (d.role === 'principal') return principalDash(d, news);
+
   if (d.role === 'admin') {
     const t = d.today, f = d.fees, th = S.me.threshold;
     const stats = statCards([['Students', d.counts.students], ['Teachers', d.counts.teachers], ['Classes', d.counts.classes], ['Sections', d.counts.sections]]);
@@ -381,10 +383,11 @@ async function dash() {
       { max: 100, warn: th, line: th, fmt: v => v + '%', empty: 'No attendance data yet.' }), 'Last 30 days · red line = required');
     const strength = chartCard('Students per class', d.strength && d.strength.length ? donut(d.strength.map(r => ({ label: 'Class ' + r.label, value: r.n })), { center: d.counts.students, sub: 'students' }) : noData('No students yet.'));
     const low = chartCard('Needs attention', d.lowAtt && d.lowAtt.length
-      ? d.lowAtt.map(s => `<div class="ml"><b>${esc(s.name)}</b><small>${esc(s.class)} – ${esc(s.section)}</small><span class="Absent">${s.pct}%</span></div>`).join('')
+      ? d.lowAtt.map(s => `<div class="ml"><b>${s.id ? stuLink(s.id, s.name) : esc(s.name)}</b><small>${esc(s.class)} – ${esc(s.section)}</small><span class="Absent">${s.pct}%</span></div>`).join('')
       : '<p style="color:var(--mut)">All students are above the required attendance.</p>', `Below ${th}%`);
+    AFTER.fn = wireSearch;
     return hello('Here is how the college is doing today.', `<a href="#/students">Students</a><a href="#/fees" class="ghost">Fees</a><a href="#/forms" class="ghost">Forms</a>`)
-      + `<div class="grid">${stats}</div>` + steps
+      + searchCard() + `<div class="grid">${stats}</div>` + steps
       + `<div class="g2">${attToday}${attTrendCard(d.trend)}</div><div class="g2">${byClass}${strength}</div>`
       + `<h3 class="sect">Fees</h3><div class="g3">${feeDonutCard(f)}${feeMonthlyCard(d.feeMonthly)}${feeKindsCard(d.feeKinds)}</div>`
       + `<div class="g2">${low}</div>` + upcoming(d) + news;
@@ -447,7 +450,7 @@ function showCreds(list) {
 /* ───────────── accounts: students / teachers / fee accounts / all users ───────────── */
 const accounts = role => async () => {
   const all = await api('/users');
-  const rows = role === 'staff' ? all.filter(u => u.role === 'admin' || u.role === 'accounts') : role ? all.filter(u => u.role === role) : all;
+  const rows = role === 'staff' ? all.filter(u => u.role === 'admin' || u.role === 'accounts' || u.role === 'principal') : role ? all.filter(u => u.role === role) : all;
 
   const cols = [
     { h: 'Name', v: u => u.name },
@@ -723,7 +726,7 @@ const accounts = role => async () => {
         'Role',
         'select',
         {
-          opts: role === 'staff' ? [['accounts', 'Fee accounts'], ['admin', 'Admin']] : [['student', 'Student'], ['teacher', 'Teacher'], ['accounts', 'Fee accounts'], ['admin', 'Admin']],
+          opts: role === 'staff' ? [['accounts', 'Fee accounts'], ['principal', 'Principal'], ['admin', 'Admin']] : [['student', 'Student'], ['teacher', 'Teacher'], ['accounts', 'Fee accounts'], ['principal', 'Principal'], ['admin', 'Admin']],
           noblank: 1
         }
       ]);
@@ -783,7 +786,7 @@ const accounts = role => async () => {
             : role === 'accounts'
               ? 'Fee accounts users'
               : role === 'staff'
-                ? 'Staff (admin & fee accounts)'
+                ? 'Staff (admin, principal & fee accounts)'
                 : 'User accounts'}
       </h2>
 
@@ -2323,7 +2326,8 @@ async function ttRun() {
       return ttShow(root, 'teacher', d, { who: d.teacher, empty: 'No lessons have been given to you yet. The admin sets the timetable.',
         head: `<div class="card"><h3>${esc(d.teacher.name)}</h3><p class="mut" style="margin:0">Your weekly timetable: which class you teach, which subject, and at what time. ${d.entries.length} lesson${d.entries.length === 1 ? '' : 's'} per week.</p></div>` });
     }
-    root.innerHTML = `<div class="tabs" id="ttTabs">${[['class', 'Class timetables'], ['teacher', 'Teacher timetables'], ['slots', 'Periods & breaks (template)']]
+    if (role !== 'admin' && TT.tab === 'slots') TT.tab = 'class';
+    root.innerHTML = `<div class="tabs" id="ttTabs">${[['class', 'Class timetables'], ['teacher', 'Teacher timetables'], ...(role === 'admin' ? [['slots', 'Periods & breaks (template)']] : [])]
       .map(([k, l]) => `<button type="button" data-tab="${k}"${TT.tab === k ? ' class="pri"' : ''}>${l}</button>`).join('')}</div><div id="ttBox"></div>`;
     $('#ttTabs').onclick = e => { const b = e.target.closest('[data-tab]'); if (b) { TT.tab = b.dataset.tab; ttRun(); } };
     const box = $('#ttBox');
@@ -2359,7 +2363,7 @@ async function ttClassBody() {
   if (!body) return;
   const d = await api(`/timetable/class?class_id=${TT.cls}&section_id=${TT.sec}`);
   if (my !== TK) return;
-  ttShow(body, 'class', d, { who: d, extra: '<button type="button" class="pri" data-tt="edit">Edit timetable</button>', empty: 'No timetable yet for this class. Press "Edit timetable" to set it.',
+  ttShow(body, 'class', d, { who: d, extra: S.me.role === 'admin' ? '<button type="button" class="pri" data-tt="edit">Edit timetable</button>' : '', empty: 'No timetable yet for this class. Press "Edit timetable" to set it.',
     on: a => { if (a === 'edit') go(() => ttEditor(body, d)); } });
 }
 async function ttEditor(box, d) {
@@ -2525,8 +2529,578 @@ async function ttAdminSlots(box) {
   };
 }
 
+/* ───────────── quick setup: add classes, subjects, teachers, assignments and students in one go ───────────── */
+const SU = { xl: null, name: '' };
+const suNorm = s => String(s == null ? '' : s).trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+const suPick = (r, ...names) => { for (const k of Object.keys(r)) if (names.includes(suNorm(k))) return String(r[k] == null ? '' : r[k]).trim(); return ''; };
+const suSplit = s => String(s || '').split(/[,;\n]+/).map(x => x.trim()).filter(Boolean);
+
+/* "11-A" -> class 11 section A ; "11" -> every section of class 11 ; "1st Year B" -> class "1st Year" section B */
+function suResolve(tok, classNames) {
+  const t = tok.trim(); if (!t) return [];
+  const hit = n => classNames.find(c => c.toLowerCase() === n.trim().toLowerCase());
+  if (hit(t)) return [{ class: hit(t), section: '' }];
+  const m = t.match(/^(.*?)[\s\-–/]*([A-Za-z0-9]{1,3})$/);
+  if (m && hit(m[1])) return [{ class: hit(m[1]), section: m[2] }];
+  return [{ class: t, section: '' }];
+}
+function suAddTeacherLine(P, t, classNames) {     // t = {name, subjects, classes, incharge, username, password}
+  P.teachers.push({ name: t.name, username: t.username || '', password: t.password || '' });
+  const cls = suSplit(t.classes).flatMap(x => suResolve(x, classNames));
+  suSplit(t.subjects).forEach(sub => {
+    P.subjects.push(sub);
+    cls.forEach(c => P.assignments.push({ teacher: t.name, subject: sub, class: c.class, section: c.section }));
+  });
+  suSplit(t.incharge).flatMap(x => suResolve(x, classNames)).forEach(c => P.incharge.push({ teacher: t.name, class: c.class, section: c.section }));
+}
+function suFromText() {
+  const P = { classes: [], subjects: [], teachers: [], assignments: [], incharge: [], students: [] };
+  const txt = id => ($('#' + id).value || '').split('\n').map(x => x.trim()).filter(Boolean);
+  txt('suC').forEach(l => {                                        // 11: A, B, C
+    const [c, secs] = l.split(':'); const cn = (c || '').trim(); if (!cn) return;
+    const list = suSplit(secs); if (!list.length) P.classes.push({ class: cn, section: '' }); else list.forEach(s => P.classes.push({ class: cn, section: s }));
+  });
+  suSplit($('#suS').value).forEach(s => P.subjects.push(s));
+  const names = [...new Set([...(S.lk.classes || []).map(c => c.name), ...P.classes.map(c => c.class)])];
+  txt('suT').forEach(l => {                                        // Name | Subjects | Classes | Incharge of
+    const p = l.split('|').map(x => x.trim());
+    if (p[0]) suAddTeacherLine(P, { name: p[0], subjects: p[1], classes: p[2], incharge: p[3] }, names);
+  });
+  return P;
+}
+function suFromWorkbook(wb) {
+  const P = { classes: [], subjects: [], teachers: [], assignments: [], incharge: [], students: [] };
+  const sheet = (...n) => { const nm = wb.SheetNames.find(s => n.includes(suNorm(s))); return nm ? XLSX.utils.sheet_to_json(wb.Sheets[nm], { defval: '', raw: false }) : []; };
+  const empty = r => Object.values(r).every(v => String(v).trim() === '');
+  sheet('classes', 'class', 'classessections').filter(r => !empty(r)).forEach(r => P.classes.push({ class: suPick(r, 'class', 'classname', 'name'), section: suPick(r, 'section', 'sections', 'sectionname') }));
+  sheet('subjects', 'subject').filter(r => !empty(r)).forEach(r => P.subjects.push(suPick(r, 'subject', 'subjectname', 'name')));
+  const names = [...new Set([...(S.lk.classes || []).map(c => c.name), ...P.classes.map(c => c.class).filter(Boolean)])];
+  sheet('teachers', 'teacher').filter(r => !empty(r)).forEach(r => {
+    const name = suPick(r, 'name', 'teacher', 'teachername'); if (!name) { P.teachers.push({ name: '' }); return; }
+    suAddTeacherLine(P, { name, subjects: suPick(r, 'subjects', 'subject'), classes: suPick(r, 'classes', 'class'), incharge: suPick(r, 'inchargeof', 'incharge', 'classincharge'), username: suPick(r, 'username'), password: suPick(r, 'password') }, names);
+  });
+  sheet('assignments', 'assignment', 'teaching').filter(r => !empty(r)).forEach(r => P.assignments.push({ teacher: suPick(r, 'teacher', 'teachername', 'name'), subject: suPick(r, 'subject'), class: suPick(r, 'class'), section: suPick(r, 'section', 'sections') }));
+  sheet('classincharge', 'incharge').filter(r => !empty(r)).forEach(r => P.incharge.push({ teacher: suPick(r, 'teacher', 'teachername', 'name'), class: suPick(r, 'class'), section: suPick(r, 'section') }));
+  sheet('students', 'student').filter(r => !empty(r)).forEach(r => P.students.push({ name: suPick(r, 'name', 'studentname', 'student'), roll_no: suPick(r, 'rollno', 'roll', 'rollnumber'), class: suPick(r, 'class', 'classname'), section: suPick(r, 'section', 'sectionname'), username: suPick(r, 'username'), password: suPick(r, 'password') }));
+  return P;
+}
+function suMerge(a, b) {
+  const o = {}; for (const k of ['classes', 'subjects', 'teachers', 'assignments', 'incharge', 'students']) o[k] = [...(a ? a[k] : []), ...(b ? b[k] : [])];
+  o.subjects = [...new Map(o.subjects.map(s => [String(s).toLowerCase(), s])).values()];
+  o.teachers = o.teachers.filter((t, i, arr) => !t.name || arr.findIndex(x => x.name.toLowerCase() === t.name.toLowerCase()) === i);
+  return o;
+}
+function suTemplate() {
+  if (typeof XLSX === 'undefined') throw new Error('Excel library not loaded. Check your internet connection.');
+  const wb = XLSX.utils.book_new();
+  const add = (n, aoa, w) => { const ws = XLSX.utils.aoa_to_sheet(aoa); ws['!cols'] = w.map(x => ({ wch: x })); XLSX.utils.book_append_sheet(wb, ws, n); };
+  add('Read me', [['QUICK SETUP – how to fill this file'], [''],
+    ['1. Classes: one row per section (Class + Section). Example: 11 / A, 11 / B, 12 / A.'],
+    ['2. Subjects: one subject per row (optional – subjects written in the Teachers sheet are created automatically).'],
+    ['3. Teachers: one row per teacher. Write the subjects and classes he teaches separated by commas.'],
+    ['    Classes: "11-A, 11-B" = those sections, "12" = every section of class 12.   Incharge of: "11-A" (optional).'],
+    ['    Username/Password are optional. If empty: username = last name in lower case, password = 12345678.'],
+    ['4. Students: Name, Roll No, Class, Section (Username/Password optional, same automatic rule).'],
+    ['5. Assignments / Class incharge sheets are optional – only if you want to list them row by row.'],
+    ['6. Upload the file in Quick setup → "Check" shows exactly what will happen before anything is saved.'],
+    ['Delete the example rows before uploading your real data.']], [100]);
+  add('Classes', [['Class', 'Section'], ['11', 'A'], ['11', 'B'], ['12', 'A']], [16, 12]);
+  add('Subjects', [['Subject'], ['Physics'], ['Chemistry'], ['Mathematics'], ['English']], [24]);
+  add('Teachers', [['Name', 'Subjects', 'Classes', 'Incharge of', 'Username', 'Password'], ['Muhammad Ali', 'Physics', '11-A, 11-B, 12', '11-A', '', ''], ['Sara Khan', 'Chemistry, English', '11, 12-A', '', '', '']], [24, 28, 24, 14, 16, 16]);
+  add('Students', [['Name', 'Roll No', 'Class', 'Section', 'Username', 'Password'], ['Ahmed Raza', '1', '11', 'A', '', ''], ['Bilal Khan', '2', '11', 'A', '', '']], [26, 10, 12, 10, 16, 16]);
+  add('Assignments', [['Teacher', 'Subject', 'Class', 'Section'], ['Muhammad Ali', 'Physics', '11', 'All']], [24, 20, 12, 12]);
+  add('Class incharge', [['Teacher', 'Class', 'Section'], ['Muhammad Ali', '11', 'A']], [24, 12, 12]);
+  XLSX.writeFile(wb, 'quick-setup-template.xlsx');
+}
+const suWord = { classes: 'Classes', sections: 'Sections', subjects: 'Subjects', teachers: 'Teachers', assignments: 'Teacher assignments', incharge: 'Class incharges', students: 'Students' };
+async function suCheck() {
+  const P = suMerge(SU.xl, suFromText());
+  if (!Object.values(P).some(a => a.length)) throw new Error('Nothing to check yet. Type some data or upload the Excel file first.');
+  const r = await api('/setup/import', 'POST', { ...P, dry: true });
+  if (!r.ok) {
+    const d = showDlg(`<h3>Please fix these ${r.errors.length + (r.more || 0)} problem(s)</h3><p class="mut">Nothing was saved. Correct them in your file/text and press Check again.</p>
+      <div style="max-height:50vh;overflow:auto">${r.errors.map(e => `<div class="bx" style="margin-bottom:8px"><b>${esc(e.sheet)} · row ${e.row}</b><br><span class="err" style="margin:0">${esc(e.msg)}</span></div>`).join('')}${r.more ? `<p class="mut">…and ${r.more} more.</p>` : ''}</div>
+      <div class="row" style="margin:14px 0 0;justify-content:flex-end"><button type="button" class="pri cancel">OK</button></div>`, 'wide');
+    $('.cancel', d).onclick = () => d.close(); return;
+  }
+  const keys = Object.keys(suWord).filter(k => r.made[k] || r.skipped[k]);
+  const d = showDlg(`<h3>Ready to import</h3><p class="mut">This is what will happen. Items that already exist are skipped, so nothing is duplicated.</p>
+    <div class="tw"><table><thead><tr><th>What</th><th>New</th><th>Already there</th></tr></thead><tbody>${keys.map(k => `<tr><td data-label="What">${suWord[k]}</td><td data-label="New"><b>${r.made[k]}</b></td><td data-label="Already there">${r.skipped[k]}</td></tr>`).join('')}</tbody></table></div>
+    <div class="row" style="margin:16px 0 0;justify-content:flex-end"><button type="button" class="cancel">Cancel</button><button type="button" class="pri" id="suGo">Import now</button></div>`);
+  $('.cancel', d).onclick = () => d.close();
+  $('#suGo', d).onclick = () => go(async () => {
+    $('#suGo', d).disabled = true;
+    const x = await api('/setup/import', 'POST', P);
+    d.close(); toast('Setup complete.'); SU.xl = null; SU.name = '';
+    suLogins(x); route();
+  }).finally(() => { const b = $('#suGo', d); if (b) b.disabled = false; });
+}
+function suLogins(x) {
+  const list = x.creds || [];
+  if (!list.length) return;
+  const head = ['Role', 'Name', 'Roll No', 'Class', 'Section', 'Username', 'Password'];
+  const lines = list.map(c => [c.role, c.name, c.roll_no || '', c.class || '', c.section || '', c.username, c.password]);
+  const d = showDlg(`<h3>${list.length} login(s) created</h3><p class="mut">Download or print this list now and hand it out. Ask everyone to change the default password after the first login.</p>
+    <div class="tw" style="max-height:48vh;overflow:auto"><table><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${lines.map(l => `<tr>${l.map((v, i) => `<td data-label="${head[i]}">${i === 5 ? '<b>' + esc(v) + '</b>' : esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+    <div class="row" style="margin:16px 0 0;justify-content:flex-end"><button type="button" id="lX">Download Excel</button><button type="button" id="lP">Print</button><button type="button" class="pri cancel">Close</button></div>`, 'wide');
+  $('.cancel', d).onclick = () => d.close();
+  $('#lX', d).onclick = () => go(async () => exportXlsx('new-logins.xlsx', 'Logins', [[COLLEGE], ['NEW LOGIN DETAILS'], [], head, ...lines]));
+  $('#lP', d).onclick = () => printTable('NEW LOGIN DETAILS', ['Total: ' + list.length], head, lines);
+}
+async function setupPage() {
+  AFTER.fn = () => {
+    $('#suTpl').onclick = () => go(async () => suTemplate());
+    const fi = $('#suFile');
+    $('#suUp').onclick = () => fi.click();
+    fi.onchange = e => go(async () => {
+      const f = e.target.files[0]; if (!f) return;
+      try {
+        if (typeof XLSX === 'undefined') throw new Error('Excel library not loaded. Check your internet connection.');
+        if (!/\.xlsx?$/i.test(f.name)) throw new Error('Please select an Excel file (.xlsx).');
+        const wb = XLSX.read(await f.arrayBuffer(), { type: 'array' });
+        SU.xl = suFromWorkbook(wb); SU.name = f.name;
+        const n = Object.values(SU.xl).reduce((a, b) => a + b.length, 0);
+        if (!n) { SU.xl = null; throw new Error('No data found. Use the template: sheets named Classes, Subjects, Teachers, Students.'); }
+        $('#suInfo').innerHTML = `<b>${esc(f.name)}</b> loaded · ${SU.xl.classes.length} class rows, ${SU.xl.teachers.length} teachers, ${SU.xl.students.length} students <button type="button" class="sm" id="suRm">Remove</button>`;
+        $('#suRm').onclick = () => { SU.xl = null; $('#suInfo').textContent = ''; };
+      } finally { e.target.value = ''; }
+    });
+    $('#suCheck').onclick = () => go(suCheck);
+  };
+  const empty = !S.lk.classes.length && !S.lk.subjects.length && !S.lk.teachers.length;
+  return `<div class="row"><h2>Quick setup</h2></div>
+  <div class="card"><h3>${empty ? 'Start a new college in minutes' : 'Add many things at once'}</h3>
+    <p class="mut" style="margin:6px 0 12px">Instead of adding everything one by one, fill one Excel file <b>or</b> just type below. Press <b>Check</b> to see exactly what will happen &mdash; nothing is saved until you confirm.</p>
+    <div class="row" style="margin:0"><button type="button" id="suTpl">1. Download Excel template</button><button type="button" id="suUp">2. Upload filled Excel</button><input type="file" id="suFile" accept=".xlsx,.xls" hidden></div>
+    <p id="suInfo" class="mut" style="margin:10px 0 0"></p></div>
+  <div class="card"><h3>Or type it here (fastest for small colleges)</h3>
+    <div class="two"><div><label for="suC">Classes &amp; sections (one class per line)</label><textarea id="suC" rows="5" placeholder="11: A, B, C&#10;12: A, B"></textarea></div>
+    <div><label for="suS">Subjects (comma or new line)</label><textarea id="suS" rows="5" placeholder="Physics, Chemistry, Mathematics, English"></textarea></div></div>
+    <label for="suT">Teachers (one per line): Name | Subjects | Classes | Incharge of (optional)</label>
+    <textarea id="suT" rows="6" placeholder="Muhammad Ali | Physics | 11-A, 11-B, 12 | 11-A&#10;Sara Khan | Chemistry, English | 11, 12-A"></textarea>
+    <p class="hint">"11-A" is one section, "12" means every section of class 12. A teacher line creates the teacher, the subjects and all assignments together. Login: username = last name, password = 12345678 (shown after import).</p></div>
+  <div class="row"><button type="button" class="pri" id="suCheck">Check &amp; preview</button></div>`;
+}
+
+/* ═════════ marks, class progress, admissions, attendance status, defaulters, student search & profile ═════════ */
+const MK = { type: '', cls: '', sec: '', subj: '' }, PG = { cls: '', sec: '', type: '', fp: '' }, AD = { cls: '', f: 'all' }, DF = { cls: '', sec: '', kind: '' };
+let _mkCss = 0;
+function mkCss() {
+  if (_mkCss && $('#mkCss')) return;
+  _mkCss = 1;
+  const st = document.createElement('style');
+  st.id = 'mkCss';
+  st.textContent = `
+.mkr{display:flex;gap:10px;align-items:center;padding:8px 4px;border-bottom:1px dashed var(--line)}
+.mkr:last-child{border:0}
+.mkr .rn{flex:none;min-width:48px;color:var(--pri)}
+.mkr .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.mkr input.mv{width:96px;flex:none;text-align:center;font-weight:600}
+.mkr label.ab{display:flex;align-items:center;gap:5px;margin:0;font-weight:500;white-space:nowrap;flex:none}
+.mkr label.ab input{width:auto}
+.mkr .pc{flex:none;min-width:64px;text-align:right}
+.pf{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 12px}
+.pf input,.pf select{width:92px}
+.pf .mut{margin:0}
+.sub-pills{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 4px}
+.sub-pills span{font-size:12.5px}
+.decs{display:inline-block;padding:2px 12px;border-radius:99px;font-weight:700;font-size:12.5px}
+.decs.send{color:var(--ok);background:color-mix(in srgb,var(--ok) 14%,transparent)}
+.decs.withhold{color:var(--bad);background:color-mix(in srgb,var(--bad) 14%,transparent)}
+.decs.nomarks{color:var(--mut);background:color-mix(in srgb,var(--mut) 18%,transparent)}
+.stl{color:var(--ink);text-decoration:none;font-weight:600;cursor:pointer;border-bottom:1px dotted var(--mut)}
+.stl:hover{color:var(--pri)}
+#tkS,dialog.prof .grid{grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin:10px 0}
+#tkS>*,dialog.prof .grid>*{animation:none}
+#tkS .card.stat,dialog.prof .card.stat{padding:10px 12px}
+#tkS .stat b,dialog.prof .stat b{font-size:1.45rem}
+#tkS .stat span,dialog.prof .stat span{font-size:11px}
+dialog.prof h3{font-size:1.5rem}
+dialog.prof .bx h4{margin-top:0}
+@media(max-width:800px){.mkr{flex-wrap:wrap}.mkr .nm{flex:1 1 55%}.mkr input.mv{width:84px}.mkr .rn{min-width:40px}.pf input,.pf select{width:46%}}`;
+  document.head.appendChild(st);
+}
+const pctPill = (p, pass) => p == null ? '<span class="Leave">—</span>' : `<span class="${p < pass ? 'Absent' : 'Present'}">${p}%</span>`;
+const stuLink = (id, name) => `<a class="stl" href="#" data-stu="${id}">${esc(name)}</a>`;
+const canSeeStu = () => ['admin', 'principal'].includes(S.me.role);
+const stuName = (id, name) => canSeeStu() ? stuLink(id, name) : esc(name);
+
+/* percentage filter: presets + a free "from … to …" range */
+function pfHtml(id, failLabel) {
+  return `<div class="pf" id="${id}"><button type="button" class="sm pri" data-p="">All</button><button type="button" class="sm" data-p="f">${failLabel || 'Failed'}</button><button type="button" class="sm" data-p="0-50">Below 50%</button><button type="button" class="sm" data-p="50-80">50–80%</button><button type="button" class="sm" data-p="80-100">80% and above</button>
+    <span class="mut">From</span><input type="number" min="0" max="100" step="1" data-pmin placeholder="min %" aria-label="minimum percent"><span class="mut">to</span><input type="number" min="0" max="100" step="1" data-pmax placeholder="max %" aria-label="maximum percent"></div>`;
+}
+function pfWire(box, pass, onChange) {
+  const mn = $('[data-pmin]', box), mx = $('[data-pmax]', box);
+  $$('[data-p]', box).forEach(b => b.onclick = () => {
+    const p = b.dataset.p;
+    if (p === '') { mn.value = ''; mx.value = ''; }
+    else if (p === 'f') { mn.value = ''; mx.value = (pass - 0.1).toFixed(1); }
+    else { const [a, c] = p.split('-'); mn.value = a; mx.value = c === '100' ? '100' : (+c - 0.1).toFixed(1); }
+    $$('[data-p]', box).forEach(x => x.classList.toggle('pri', x === b));
+    onChange();
+  });
+  [mn, mx].forEach(i => i.addEventListener('input', () => { $$('[data-p]', box).forEach(x => x.classList.remove('pri')); onChange(); }));
+}
+const pfTest = (box, p) => {
+  const a = $('[data-pmin]', box).value, b = $('[data-pmax]', box).value;
+  if (a === '' && b === '') return true;
+  if (p == null) return false;
+  return (a === '' || p >= +a) && (b === '' || p <= +b);
+};
+const optsHtml = (list, sel, blank) => (blank ? `<option value="">${esc(blank)}</option>` : '') + list.map(([k, l]) => `<option value="${esc(k)}"${String(k) === String(sel) ? ' selected' : ''}>${esc(l)}</option>`).join('');
+const secsOf = c => (S.lk.sections || []).filter(s => String(s.class_id) === String(c));
+
+/* ───────────── Marks page ───────────── */
+async function marksPage() {
+  mkCss();
+  const role = S.me.role, canW = role !== 'principal', cfg = await api('/marks/config');
+  const mine = canW ? await api('/marks/mine') : [];
+  const uniqC = new Map(); mine.forEach(m => uniqC.set(m.class_id, m.class));
+  const classes = role === 'teacher' ? [...uniqC].map(([id, name]) => [id, name]) : opts('classes');
+  if (MK.cls && !classes.some(c => String(c[0]) === String(MK.cls))) { MK.cls = ''; MK.sec = ''; }
+  const secs = MK.cls ? (role === 'teacher' ? [...new Map(mine.filter(m => String(m.class_id) === String(MK.cls)).map(m => [m.section_id, m.section]))] : secsOf(MK.cls).map(s => [s.id, s.name])) : [];
+  if (MK.sec && !secs.some(s => String(s[0]) === String(MK.sec))) MK.sec = '';
+  const subs = role === 'teacher' ? [...new Map(mine.map(m => [m.subject_id, m.subject]))] : opts('subjects');
+  const p = new URLSearchParams();
+  for (const [k, v] of [['type', MK.type], ['class_id', MK.cls], ['section_id', MK.sec], ['subject_id', MK.subj]]) if (v) p.set(k, v);
+  const list = await api('/marks/assessments?' + p);
+  const rows = list.map(a => ({ ...a }));
+  AFTER.fn = () => {
+    $('#mkF').onchange = e => {
+      if (e.target.id === 'mkT') MK.type = e.target.value;
+      if (e.target.id === 'mkC') { MK.cls = e.target.value; MK.sec = ''; }
+      if (e.target.id === 'mkS') MK.sec = e.target.value;
+      if (e.target.id === 'mkJ') MK.subj = e.target.value;
+      route();
+    };
+    if ($('#mkAdd')) $('#mkAdd').onclick = () => go(() => testForm(null, mine, cfg));
+    if ($('#mkPassSave')) $('#mkPassSave').onclick = () => go(async () => { await api('/marks/config', 'PUT', { pass_pct: $('#mkPass').value }); toast('Pass percentage saved'); route(); });
+    $('#mkList').onclick = e => {
+      const b = e.target.closest('[data-mk]'); if (!b) return;
+      const id = b.dataset.id, a = rows.find(x => String(x.id) === id);
+      if (b.dataset.mk === 'open') go(() => openTest(+id));
+      else if (b.dataset.mk === 'edit') go(() => testForm(a, mine, cfg));
+      else if (b.dataset.mk === 'del' && confirm(`Delete "${a.title}" and all its marks?`)) go(async () => { await api('/marks/assessments/' + id, 'DELETE'); toast('Test deleted'); route(); });
+    };
+  };
+  const passBox = role === 'admin'
+    ? `<div class="card"><div class="row" style="margin:0"><label for="mkPass" style="margin:0">A paper is "fail" below</label><input type="number" id="mkPass" min="1" max="100" step="1" value="${cfg.pass_pct}" style="width:90px"><span class="mut" style="margin:0">% marks</span><button type="button" class="pri" id="mkPassSave">Save</button></div><p class="hint">This one pass percentage is used everywhere: marks, class progress, admissions and student profiles.</p></div>`
+    : `<p class="hint" style="margin:0 0 12px">A paper counts as <b>fail</b> below <b>${cfg.pass_pct}%</b> (set by the admin).</p>`;
+  return `<div class="row"><h2>Marks</h2>${canW ? '<button type="button" class="pri" id="mkAdd">+ Add test</button>' : ''}</div>${passBox}
+  <div class="card"><div class="row" style="margin:0" id="mkF"><select id="mkT">${optsHtml(cfg.types.map(t => [t, t]), MK.type, 'All types of test')}</select>
+    <select id="mkC">${optsHtml(classes, MK.cls, 'All classes')}</select>${MK.cls ? `<select id="mkS">${optsHtml(secs, MK.sec, 'All sections')}</select>` : ''}
+    <select id="mkJ">${optsHtml(subs, MK.subj, 'All subjects')}</select></div></div>
+  <div id="mkList" class="card">${canW && !mine.length ? '<p class="hint" style="margin:0 0 12px">No subjects are assigned to you yet, so you cannot add tests. Ask the admin to assign your classes and subjects first.</p>' : ''}${table(rows, [
+    { h: 'Date', v: a => a.date }, { h: 'Type', v: a => a.type }, { h: 'Test', v: a => a.title, wrap: 1 }, { h: 'Class', v: a => a.class + ' – ' + a.section }, { h: 'Subject', v: a => a.subject },
+    { h: 'Total', v: a => a.total }, { h: 'Entered', v: a => `${a.entered}/${a.students}` },
+    { h: 'Failed', html: 1, v: a => a.appeared ? `<span class="${a.failed ? 'Absent' : 'Present'}">${a.failed}</span> <span class="mut">of ${a.appeared}</span>` : '—' },
+    { h: 'Average', html: 1, v: a => a.avg == null ? '—' : pctPill(a.avg, cfg.pass_pct) }
+  ], { actions: a => `<button type="button" class="sm pri" data-mk="open" data-id="${a.id}">${canW ? 'Open / enter marks' : 'Open'}</button>${canW ? `<button type="button" class="sm" data-mk="edit" data-id="${a.id}">Edit</button><button type="button" class="sm danger" data-mk="del" data-id="${a.id}">Delete</button>` : ''}` })}</div>`;
+}
+function testForm(a, mine, cfg) {
+  const fields = [];
+  if (!a) {
+    if (!mine.length) throw new Error('No class and subject is assigned yet. Add assignments first.');
+    fields.push(['combo', 'Class · Section · Subject', 'select', { noblank: 1, opts: mine.map(m => [`${m.class_id}|${m.section_id}|${m.subject_id}`, `${m.class} – ${m.section} · ${m.subject}`]) }]);
+  }
+  fields.push(['type', 'Type of test', 'select', { noblank: 1, opts: cfg.types.map(t => [t, t]) }], ['title', 'Name (optional, e.g. Chapter 3)'], ['total', 'Total marks', 'number'], ['date', 'Date', 'date']);
+  const f = form(a ? 'Edit test' : 'Add test', fields, a ? { type: a.type, title: a.title, total: a.total, date: a.date } : { total: 50, date: today() }, async v => {
+    if (a) return api('/marks/assessments/' + a.id, 'PUT', { type: v.type, title: v.title, total: v.total, date: v.date });
+    const [c, s, j] = String(v.combo).split('|');
+    const r = await api('/marks/assessments', 'POST', { class_id: c, section_id: s, subject_id: j, type: v.type, title: v.title, total: v.total, date: v.date });
+    setTimeout(() => go(() => openTest(r.id)), 350);
+  });
+  return f;
+}
+
+/* one test: enter / view marks, live statistics and the percentage filter */
+async function openTest(id) {
+  mkCss();
+  const d = await api('/marks/assessments/' + id), a = d.assessment, pass = d.pass_pct, canW = S.me.role !== 'principal';
+  const rowsHtml = d.students.map(s => `<div class="mkr" data-id="${s.id}"><b class="rn">${esc(s.roll_no)}</b><span class="nm">${esc(s.name)}</span>${canW
+    ? `<input class="mv" type="number" inputmode="decimal" min="0" max="${a.total}" step="0.5" value="${s.obtained ?? ''}"${s.absent ? ' disabled' : ''} aria-label="marks of ${esc(s.name)}"><label class="ab"><input type="checkbox" class="abs"${s.absent ? ' checked' : ''}> Absent</label>`
+    : `<span>${s.absent ? 'Absent' : s.obtained ?? '—'}</span>`}<span class="pc"></span></div>`).join('') || '<p class="hint">No students in this class and section.</p>';
+  const dlg = showDlg(`<h3>${esc(a.title)}</h3><p class="mut" style="margin:0 0 4px">${esc(a.type)} · Class ${esc(a.class)} – ${esc(a.section)} · ${esc(a.subject)} · Total marks ${a.total} · ${fmtD(a.date)}</p>
+    <div id="tkW"><div class="grid" id="tkS"></div>${pfHtml('tkP')}<div id="tkRows">${rowsHtml}</div></div><div class="err" id="tkE" role="alert"></div>
+    <div class="row" style="margin:16px 0 0;justify-content:flex-end"><button type="button" id="tkX">Download Excel</button><button type="button" id="tkPr">Print</button><button type="button" class="cancel">Close</button>${canW ? '<button type="button" class="pri" id="tkSave">Save marks</button>' : ''}</div>`, 'wide');
+  const rows = $$('.mkr', dlg), val = r => {
+    const ab = $('.abs', r), s0 = d.students.find(s => String(s.id) === r.dataset.id);
+    if (ab ? ab.checked : s0.absent) return { absent: 1, p: null, o: null };
+    const inp = $('.mv', r), v = inp ? inp.value.trim() : (s0.obtained ?? '');
+    if (v === '' || v === null) return { absent: 0, p: null, o: null };
+    const n = Number(v);
+    return { absent: 0, o: n, p: Math.round(1000 * n / a.total) / 10, bad: !(n >= 0 && n <= a.total) };
+  };
+  const calc = () => {
+    let app = 0, fail = 0, sum = 0, ent = 0;
+    rows.forEach(r => {
+      const x = val(r), pc = $('.pc', r);
+      pc.innerHTML = x.absent ? '<span class="Leave">Absent</span>' : x.bad ? '<span class="Absent">!</span>' : pctPill(x.p, pass);
+      if (x.absent || x.o != null) ent++;
+      if (!x.absent && x.p != null && !x.bad) { app++; sum += x.p; if (x.p < pass) fail++; }
+      r.style.display = pfTest($('#tkP', dlg), x.bad ? null : x.p) ? '' : 'none';
+    });
+    $('#tkS', dlg).innerHTML = statCards([['Appeared', app], ['Failed', fail], ['Passed', app - fail], ['Pass rate', app ? Math.round(1000 * (app - fail) / app) / 10 + '%' : '—'], ['Average', app ? Math.round(10 * sum / app) / 10 + '%' : '—'], ['Marks entered', `${ent}/${rows.length}`]]);
+  };
+  pfWire($('#tkP', dlg), pass, calc);
+  $('#tkW', dlg).addEventListener('input', e => { if (e.target.matches('.mv,.abs')) { if (e.target.matches('.abs')) { const r = e.target.closest('.mkr'), i = $('.mv', r); i.disabled = e.target.checked; if (e.target.checked) i.value = ''; } calc(); } });
+  $('#tkW', dlg).addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || !e.target.matches('.mv')) return;
+    e.preventDefault();
+    const all = $$('.mv:not(:disabled)', dlg), i = all.indexOf(e.target);
+    if (all[i + 1]) { all[i + 1].focus(); all[i + 1].select(); }
+  });
+  $('.cancel', dlg).onclick = () => dlg.close();
+  const tableData = () => rows.filter(r => r.style.display !== 'none').map(r => {
+    const x = val(r), s = d.students.find(z => String(z.id) === r.dataset.id);
+    return [s.roll_no, s.name, x.absent ? 'Absent' : x.o ?? '', x.p == null ? '' : x.p + '%', x.p == null ? '' : x.p < pass ? 'Fail' : 'Pass'];
+  });
+  const head = ['Roll', 'Name', `Marks (of ${a.total})`, 'Percentage', 'Result'], info = `${a.type} · Class ${a.class} – ${a.section} · ${a.subject}`;
+  $('#tkX', dlg).onclick = () => go(async () => exportXlsx(`marks_${a.class}-${a.section}_${a.subject}.xlsx`, 'Marks', [[COLLEGE], [a.title], [info], [], head, ...tableData()]));
+  $('#tkPr', dlg).onclick = () => printTable(a.title, [info, 'Date: ' + fmtD(a.date), `Pass mark: ${pass}%`], head, tableData());
+  if (canW) $('#tkSave', dlg).onclick = () => go(async () => {
+    $('#tkE', dlg).textContent = '';
+    const out = rows.map(r => { const x = val(r); if (x.bad) throw new Error(`Marks must be between 0 and ${a.total}`); return { student_id: +r.dataset.id, absent: x.absent, obtained: x.o }; });
+    await api(`/marks/assessments/${id}/marks`, 'PUT', { rows: out });
+    toast('Marks saved');
+    route();
+  }).catch(() => {});
+  calc();
+}
+
+/* ───────────── Class progress ───────────── */
+async function progressPage() {
+  mkCss();
+  const role = S.me.role, cfg = await api('/marks/config'), pass = cfg.pass_pct;
+  const mine = role === 'teacher' ? await api('/marks/mine') : null;
+  const classes = role === 'teacher' ? [...new Map(mine.map(m => [m.class_id, m.class]))] : opts('classes');
+  if (role === 'teacher' && !classes.length) return `<div class="row"><h2>Class progress</h2></div><div class="card empty">No class is assigned to you yet.</div>`;
+  if (role === 'teacher' && !classes.some(c => String(c[0]) === String(PG.cls))) PG.cls = classes[0][0];
+  if (PG.cls && !classes.some(c => String(c[0]) === String(PG.cls))) PG.cls = '';
+  const secs = PG.cls ? (role === 'teacher' ? [...new Map(mine.filter(m => String(m.class_id) === String(PG.cls)).map(m => [m.section_id, m.section]))] : secsOf(PG.cls).map(s => [s.id, s.name])) : [];
+  if (PG.sec && !secs.some(s => String(s[0]) === String(PG.sec))) PG.sec = '';
+  const tq = PG.type ? '&type=' + encodeURIComponent(PG.type) : '';
+  const bar = `<div class="card"><div class="row" style="margin:0" id="pgF"><select id="pgC">${optsHtml(classes, PG.cls, role === 'teacher' ? '' : 'All classes (overview)')}</select>${PG.cls ? `<select id="pgS">${optsHtml(secs, PG.sec, 'All sections')}</select>` : ''}
+    <select id="pgT">${optsHtml(cfg.types.map(t => [t, t]), PG.type, 'All tests together')}</select></div></div>`;
+  const wireBar = () => { $('#pgF').onchange = e => { if (e.target.id === 'pgC') { PG.cls = e.target.value; PG.sec = ''; } if (e.target.id === 'pgS') PG.sec = e.target.value; if (e.target.id === 'pgT') PG.type = e.target.value; route(); }; };
+  if (!PG.cls) {
+    const o = await api('/progress/overview?' + tq.slice(1));
+    AFTER.fn = () => { wireBar(); $('#pgO').onclick = e => { const b = e.target.closest('[data-go]'); if (!b) return; PG.cls = b.dataset.c; PG.sec = b.dataset.s; route(); }; };
+    const withM = o.rows.filter(r => r.with_marks);
+    return `<div class="row"><h2>Class progress</h2></div>${bar}
+      <div class="grid">${statCards([['Pass mark', pass + '%'], ['Sections with marks', withM.length], ['Students failing a paper', withM.reduce((a, r) => a + r.failed_students, 0)]])}</div>
+      ${chartCard('Average percentage by class', hbars(withM.map(r => ({ label: `${r.class} – ${r.section}`, value: r.avg_pct, c: r.avg_pct < pass ? 'var(--bad)' : 'var(--btn2)', txt: r.avg_pct + '%' })), { max: 100, empty: 'No marks have been entered yet.' }), PG.type || 'All tests')}
+      <div class="card" id="pgO">${table(o.rows, [
+        { h: 'Class', v: r => r.class + ' – ' + r.section }, { h: 'Students', v: r => r.students }, { h: 'With marks', v: r => r.with_marks },
+        { h: 'Failed students', html: 1, v: r => r.with_marks ? `<span class="${r.failed_students ? 'Absent' : 'Present'}">${r.failed_students}</span>` : '—' },
+        { h: 'Pass rate', html: 1, v: r => r.pass_rate == null ? '—' : pctPill(r.pass_rate, 50) }, { h: 'Average', html: 1, v: r => r.avg_pct == null ? '—' : pctPill(r.avg_pct, pass) }
+      ], { actions: r => `<button type="button" class="sm pri" data-go data-c="${r.class_id}" data-s="${r.section_id}">Details</button>` })}</div>
+      <p class="hint">Failed students = students who failed at least one subject. A subject is failed when the student's total in that subject is below ${pass}%.</p>`;
+  }
+  const d = await api(`/progress?class_id=${PG.cls}${PG.sec ? '&section_id=' + PG.sec : ''}${tq}`), sm = d.summary;
+  const title = `Class ${nm('classes', PG.cls)}${PG.sec ? ' – ' + nm('sections', PG.sec) : ''}`;
+  let shown = d.students;
+  AFTER.fn = () => {
+    wireBar();
+    const box = $('#pgP'), draw = () => {
+      const fp = +$('#pgFp').value || 0;
+      shown = d.students.filter(s => pfTest(box, s.pct) && s.failed >= fp);
+      $('#pgSt').innerHTML = table(shown, [
+        { h: 'Roll', v: s => s.roll_no }, { h: 'Name', html: 1, v: s => stuName(s.id, s.name) }, ...(PG.sec ? [] : [{ h: 'Section', v: s => s.section }]),
+        { h: 'Overall %', html: 1, v: s => s.has ? pctPill(s.pct, pass) : '—' }, { h: 'Failed papers', html: 1, v: s => s.has ? `<span class="${s.failed ? 'Absent' : 'Present'}">${s.failed}</span>` : '—' },
+        { h: 'Failed in', wrap: 1, v: s => s.failed_names.join(', ') }
+      ]);
+      $('#pgCnt').textContent = `${shown.length} of ${d.students.length} students`;
+    };
+    pfWire(box, pass, draw); $('#pgFp').onchange = draw; draw();
+    const rowsOut = () => shown.map(s => [s.roll_no, s.name, s.section, s.has ? s.pct + '%' : '', s.has ? s.failed : '', s.failed_names.join(', ')]);
+    const head = ['Roll', 'Name', 'Section', 'Overall %', 'Failed papers', 'Failed in'];
+    $('#pgX').onclick = () => go(async () => exportXlsx('class_progress.xlsx', 'Progress', [[COLLEGE], ['CLASS PROGRESS – ' + title], [PG.type || 'All tests together', 'Pass mark ' + pass + '%'], [], head, ...rowsOut()]));
+    $('#pgPr').onclick = () => printTable('CLASS PROGRESS – ' + title, [PG.type || 'All tests together', `Pass mark: ${pass}%`, `Students: ${shown.length}`], head, rowsOut());
+  };
+  return `<div class="row"><h2>Class progress</h2></div>${bar}
+    <div class="grid">${statCards([['Students', sm.students], ['With marks', sm.with_marks], ['Failed students', sm.failed_students], ['Pass rate', sm.pass_rate == null ? '—' : sm.pass_rate + '%'], ['Average', sm.avg_pct == null ? '—' : sm.avg_pct + '%']])}</div>
+    ${sm.with_marks ? `<div class="g2">${chartCard('Students by percentage', hbars(sm.bands.map((b, i) => ({ label: b.label, value: b.n, c: i === 0 ? 'var(--bad)' : 'var(--btn2)' })), { max: Math.max(1, sm.with_marks) }), `${title} · ${PG.type || 'all tests'}`)}
+      ${chartCard('Subjects', table(d.subjects, [{ h: 'Subject', v: s => s.name }, { h: 'Appeared', v: s => s.appeared }, { h: 'Failed', html: 1, v: s => `<span class="${s.failed ? 'Absent' : 'Present'}">${s.failed}</span>` }, { h: 'Average', html: 1, v: s => pctPill(s.avg, pass) }]), `Pass mark ${pass}%`)}</div>`
+      : '<div class="card empty">No marks have been entered for this selection yet.</div>'}
+    <div class="card"><h3>Students</h3><div id="pgP">${pfHtml('pgPB', 'Below pass mark')}</div>
+      <div class="pf"><span class="mut">Failed papers</span><select id="pgFp"><option value="">Any</option><option value="1">1 or more</option><option value="2">2 or more</option><option value="3">3 or more</option><option value="4">4 or more</option></select><span class="mut" id="pgCnt"></span>
+      <button type="button" id="pgX">Download Excel</button><button type="button" id="pgPr">Print</button></div><div id="pgSt"></div></div>`;
+}
+
+/* ───────────── Admissions (who is sent to the board) ───────────── */
+async function admissionsPage() {
+  mkCss();
+  const cfg = await api('/marks/config'), isA = S.me.role === 'admin', classes = opts('classes');
+  if (!classes.some(c => String(c[0]) === String(AD.cls))) AD.cls = classes.length ? classes[classes.length - 1][0] : '';
+  const basisTxt = cfg.adm_basis === 'all' ? 'all tests together' : cfg.adm_basis;
+  const rule = isA
+    ? `<div class="card"><h3>Admission rule</h3><div class="row" style="margin:0 0 6px"><span class="mut" style="margin:0">Count failed papers in</span><select id="adB">${optsHtml([['all', 'All tests together'], ...cfg.types.map(t => [t, t])], cfg.adm_basis)}</select>
+        <span class="mut" style="margin:0">Hold back a student with more than</span><input type="number" id="adM" min="0" max="20" step="1" value="${cfg.adm_max_fail}" style="width:80px"><span class="mut" style="margin:0">failed paper(s)</span><button type="button" class="pri" id="adSave">Save rule</button></div>
+        <p class="hint">Change this whenever the board's condition changes. A paper is failed below ${cfg.pass_pct}% (set on the Marks page).</p></div>`
+    : `<div class="card"><h3>Admission rule</h3><p style="margin:0">Failed papers are counted in <b>${esc(basisTxt)}</b>. A student with <b>more than ${cfg.adm_max_fail}</b> failed paper(s) is held back. A paper is failed below <b>${cfg.pass_pct}%</b>. The admin sets these.</p></div>`;
+  if (!AD.cls) return `<div class="row"><h2>Admissions</h2></div>${rule}<div class="card empty">Create classes first.</div>`;
+  const d = await api('/admissions?class_id=' + AD.cls), sm = d.summary;
+  const label = { send: 'Send to board', withhold: 'Hold back', nomarks: 'No marks yet' };
+  const shownRows = () => d.rows.filter(r => AD.f === 'all' || r.final === AD.f);
+  AFTER.fn = () => {
+    $('#adC').onchange = e => { AD.cls = e.target.value; route(); };
+    if (isA) $('#adSave').onclick = () => go(async () => { await api('/marks/config', 'PUT', { adm_basis: $('#adB').value, adm_max_fail: $('#adM').value }); toast('Rule saved'); route(); });
+    $('#adTabs').onclick = e => { const b = e.target.closest('[data-f]'); if (b) { AD.f = b.dataset.f; route(); } };
+    const head = ['Roll', 'Name', 'Section', 'Overall %', 'Failed papers', 'Failed in', 'Decision'];
+    const out = () => shownRows().map(r => [r.roll_no, r.name, r.section, r.has ? r.pct + '%' : '', r.has ? r.failed : '', r.failed_names.join(', '), label[r.final] + (r.override ? ' (decided by admin)' : '')]);
+    const ttl = `ADMISSION LIST – CLASS ${nm('classes', AD.cls)}`;
+    $('#adX').onclick = () => go(async () => exportXlsx('admission_list.xlsx', 'Admissions', [[COLLEGE], [ttl], [`Failed papers counted in: ${basisTxt}`, `Held back if more than ${d.max_fail} failed paper(s)`], [], head, ...out()]));
+    $('#adPr').onclick = () => printTable(ttl, [`Failed papers counted in: ${basisTxt}`, `Held back if more than ${d.max_fail} failed paper(s) · pass mark ${d.pass_pct}%`, `Showing: ${AD.f === 'all' ? 'all students' : label[AD.f]}`], head, out());
+    $('#adT').onclick = e => {
+      const b = e.target.closest('[data-ov]'); if (!b) return;
+      const id = b.dataset.id, dec = b.dataset.ov;
+      go(async () => { await api('/admissions/override', 'PUT', { student_id: id, decision: dec, note: dec === 'auto' ? '' : (prompt('Reason (optional)') || '') }); toast('Saved'); route(); });
+    };
+  };
+  const tabs = [['all', 'All', sm.total], ['send', 'Send to board', sm.send], ['withhold', 'Hold back', sm.withhold], ['nomarks', 'No marks yet', sm.nomarks]];
+  return `<div class="row"><h2>Admissions</h2><select id="adC">${optsHtml(classes, AD.cls)}</select></div>${rule}
+    <div class="grid">${statCards([['Students', sm.total], ['Send to board', sm.send], ['Hold back', sm.withhold], ['No marks yet', sm.nomarks], ['Decided by admin', sm.overrides]])}</div>
+    <div class="card"><div class="row" style="margin:0 0 12px"><div class="chips" id="adTabs" style="margin:0">${tabs.map(([k, l, n]) => `<button type="button" data-f="${k}" class="${AD.f === k ? 'pri' : ''}">${l}<b>${n}</b></button>`).join('')}</div>
+      <span style="flex:1"></span><button type="button" id="adX">Download Excel</button><button type="button" id="adPr">Print list</button></div>
+      <div id="adT">${table(shownRows(), [
+        { h: 'Roll', v: r => r.roll_no }, { h: 'Name', html: 1, v: r => stuLink(r.id, r.name) }, { h: 'Section', v: r => r.section }, { h: 'Overall %', html: 1, v: r => r.has ? pctPill(r.pct, d.pass_pct) : '—' },
+        { h: 'Failed papers', html: 1, v: r => r.has ? `<span class="${r.failed > d.max_fail ? 'Absent' : 'Present'}">${r.failed}</span>` : '—' }, { h: 'Failed in', wrap: 1, v: r => r.failed_names.join(', ') },
+        { h: 'Decision', html: 1, v: r => `<span class="decs ${r.final}">${label[r.final]}</span>${r.override ? `<br><small class="mut">decided by admin${r.note ? ': ' + esc(r.note) : ''}</small>` : ''}` }
+      ], isA ? { actions: r => r.override ? '<button type="button" class="sm" data-ov="auto" data-id="' + r.id + '">Back to automatic</button>'
+        : (r.final === 'withhold' ? `<button type="button" class="sm" data-ov="allow" data-id="${r.id}">Send anyway</button>` : r.final === 'send' ? `<button type="button" class="sm danger" data-ov="withhold" data-id="${r.id}">Hold back</button>` : '') } : {})}</div></div>
+    <p class="hint">Papers are counted subject by subject: a student's total marks in a subject (in ${esc(basisTxt)}) are compared with the pass mark of ${d.pass_pct}%.</p>`;
+}
+
+/* ───────────── Attendance status (has every class incharge marked attendance?) ───────────── */
+const ATS = { date: '' };
+async function attStatusPage() {
+  const date = ATS.date || today(), d = await api('/attendance/status?date=' + date), rows = d.rows.filter(r => r.status !== 'nostudents');
+  const lab = { marked: ['ok', '✓ Marked'], partial: ['wait', 'Partly marked'], pending: ['wait', 'Not marked yet'], noincharge: ['wait', 'No class incharge'] };
+  const n = k => rows.filter(r => r.status === k).length;
+  AFTER.fn = () => {
+    $('#asD').onchange = e => { ATS.date = e.target.value || today(); route(); };
+    const head = ['Class', 'Section', 'Class incharge', 'Students', 'Marked', 'Present', 'Absent', 'Leave', 'Status'];
+    const out = () => rows.map(r => [r.class, r.section, r.teacher || '—', r.students, r.marked, r.present, r.absent, r.leave, lab[r.status][1].replace('✓ ', '')]);
+    $('#asX').onclick = () => go(async () => exportXlsx('attendance_status.xlsx', 'Status', [[COLLEGE], ['ATTENDANCE STATUS – ' + d.date], [], head, ...out()]));
+    $('#asP').onclick = () => printTable('ATTENDANCE STATUS', ['Date: ' + fmtD(d.date), `Marked: ${n('marked')} of ${rows.length} classes`], head, out());
+  };
+  return `<div class="row"><h2>Attendance status</h2><input type="date" id="asD" value="${esc(d.date)}" max="${today()}"><button type="button" id="asX">Download Excel</button><button type="button" id="asP">Print</button></div>
+    <div class="grid">${statCards([['Classes', rows.length], ['Marked', n('marked')], ['Not marked', n('pending') + n('partial')], ['No incharge', n('noincharge')]])}</div>
+    <div class="card">${table(rows, [
+      { h: 'Class', v: r => r.class + ' – ' + r.section }, { h: 'Class incharge', v: r => r.teacher || '—' }, { h: 'Students', v: r => r.students }, { h: 'Marked', v: r => `${r.marked}/${r.students}` },
+      { h: 'Present', v: r => r.marked ? r.present : '' }, { h: 'Absent', v: r => r.marked ? r.absent : '' }, { h: 'Leave', v: r => r.marked ? r.leave : '' },
+      { h: 'Status', html: 1, v: r => `<span class="chip ${lab[r.status][0]}">${lab[r.status][1]}</span>` }])}</div>`;
+}
+
+/* ───────────── Fee defaulters & fines (principal / admin, view only) ───────────── */
+async function defaultersPage() {
+  const all = await api('/fees?status=open');
+  const sel = all.filter(x => (!DF.cls || String(x.class_id) === String(DF.cls)) && (!DF.sec || String(x.section_id) === String(DF.sec)) && (!DF.kind || x.kind === DF.kind));
+  const m = new Map();
+  sel.forEach(x => { let s = m.get(x.student_id); if (!s) m.set(x.student_id, s = { id: x.student_id, name: x.student, roll: x.roll_no, cls: x.class, sec: x.section, fee: 0, fine: 0 }); if (x.kind === 'Fine') s.fine += x.balance; else s.fee += x.balance; });
+  const rows = [...m.values()].sort((a, b) => (b.fee + b.fine) - (a.fee + a.fine));
+  const tot = rows.reduce((a, r) => a + r.fee + r.fine, 0), secs = DF.cls ? secsOf(DF.cls).map(s => [s.id, s.name]) : [];
+  AFTER.fn = () => {
+    $('#dfF').onchange = e => { if (e.target.id === 'dfC') { DF.cls = e.target.value; DF.sec = ''; } if (e.target.id === 'dfS') DF.sec = e.target.value; if (e.target.id === 'dfK') DF.kind = e.target.value; route(); };
+    const head = ['Roll', 'Name', 'Class', 'Fees due', 'Fines due', 'Total due'];
+    const out = () => rows.map(r => [r.roll, r.name, r.cls + ' – ' + r.sec, r.fee, r.fine, r.fee + r.fine]);
+    $('#dfX').onclick = () => go(async () => exportXlsx('fee_defaulters.xlsx', 'Defaulters', [[COLLEGE], ['FEE & FINE DEFAULTERS'], [], head, ...out(), [], ['', '', 'Total', '', '', tot]]));
+    $('#dfP').onclick = () => printTable('FEE & FINE DEFAULTERS', [`Students: ${rows.length}`, `Total outstanding: ${rs(tot)}`], head, out());
+  };
+  return `<div class="row"><h2>Fee defaulters &amp; fines</h2><button type="button" id="dfX">Download Excel</button><button type="button" id="dfP">Print</button></div>
+    <div class="card"><div class="row" style="margin:0" id="dfF"><select id="dfC">${optsHtml(opts('classes'), DF.cls, 'All classes')}</select>${DF.cls ? `<select id="dfS">${optsHtml(secs, DF.sec, 'All sections')}</select>` : ''}
+      <select id="dfK">${optsHtml([['Fee', 'Fees only'], ['Fine', 'Fines only']], DF.kind, 'Fees and fines')}</select></div></div>
+    <div class="grid">${statCards([['Students with dues', rows.length], ['Total outstanding', rs(tot)], ['Fees due', rs(rows.reduce((a, r) => a + r.fee, 0))], ['Fines due', rs(rows.reduce((a, r) => a + r.fine, 0))]])}</div>
+    <div class="card">${table(rows, [{ h: 'Roll', v: r => r.roll }, { h: 'Name', html: 1, v: r => stuName(r.id, r.name) }, { h: 'Class', v: r => r.cls + ' – ' + r.sec },
+      { h: 'Fees due', v: r => r.fee }, { h: 'Fines due', v: r => r.fine }, { h: 'Total due', html: 1, v: r => `<b class="Absent">${r.fee + r.fine}</b>` }])}</div>`;
+}
+
+/* ───────────── student search (admin & principal) and the full student profile ───────────── */
+const searchCard = () => `<div class="card" id="ssCard"><h3>Find a student</h3><div class="row" style="margin:0"><input id="ssQ" type="search" placeholder="Type the student's name or roll number…" autocomplete="off" style="flex:1;min-width:220px"><button type="button" class="pri" id="ssGo">Search</button></div><div id="ssRes" class="sl" style="margin-top:12px"></div></div>`;
+function wireSearch() {
+  const inp = $('#ssQ'), out = $('#ssRes'); if (!inp) return;
+  let t, seq = 0;
+  const run = () => go(async () => {
+    const q = inp.value.trim(), my = ++seq;
+    if (!q) { out.innerHTML = ''; return; }
+    const r = await api('/students/search?q=' + encodeURIComponent(q));
+    if (my !== seq) return;
+    out.innerHTML = r.length ? r.map(s => `<button type="button" class="sr" data-stu="${s.id}"><b>${esc(s.roll_no)}</b><span>${esc(s.name)}</span><small>${esc(s.class)} – ${esc(s.section)}${s.active ? '' : ' · inactive'}</small></button>`).join('') : '<p class="mut" style="grid-column:1/-1">No student found.</p>';
+  });
+  inp.oninput = () => { clearTimeout(t); t = setTimeout(run, 250); };
+  inp.onkeydown = e => { if (e.key === 'Enter') { clearTimeout(t); run(); } };
+  $('#ssGo').onclick = run;
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-stu]');
+  if (!b || !S.me || !['admin', 'principal'].includes(S.me.role)) return;
+  e.preventDefault();
+  go(() => openStudent(+b.dataset.stu));
+});
+async function openStudent(id) {
+  mkCss();
+  const p = await api(`/students/${id}/profile`), st = p.student, a = p.attendance, m = p.marks, pass = m.pass_pct, th = a.threshold, cn = { P: 0, A: 0, L: 0 };
+  a.counts.forEach(c => { if (c.status === 'Absent') cn.A += c.n; else if (c.status === 'Leave') cn.L += c.n; else cn.P += c.n; });
+  const ad = p.admission, adLab = { send: 'Send to board', withhold: 'Hold back', nomarks: 'No marks yet' };
+  const ms = lastMonths(6), by = Object.fromEntries(a.monthly.map(r => [r.m, r.pct]));
+  const typeBlocks = m.by_type.length ? m.by_type.map(t => `<div class="bx"><h4>${esc(t.type)} — overall ${pctPill(t.pct, pass)}</h4><div class="sub-pills">${t.subjects.map(s => `<span class="${s.failed ? 'Absent' : 'Present'}">${esc(s.name)} ${s.pct}%</span>`).join('')}</div>
+      <small class="mut">${t.failed.length ? 'Failed: ' + esc(t.failed.join(', ')) : 'No failed paper'}</small></div>`).join('') : '<p class="mut">No marks have been entered for this student yet.</p>';
+  const testRows = m.tests.length ? table(m.tests, [{ h: 'Date', v: t => t.date }, { h: 'Type', v: t => t.type }, { h: 'Test', v: t => t.title, wrap: 1 }, { h: 'Subject', v: t => t.subject },
+    { h: 'Marks', v: t => t.absent ? 'Absent' : t.obtained == null ? '—' : `${t.obtained} / ${t.total}` }, { h: '%', html: 1, v: t => pctPill(t.pct, pass) }]) : '';
+  const dlg = showDlg(`<h3>${esc(st.name)}</h3><p class="mut" style="margin:0">Roll no <b>${esc(st.roll_no)}</b> · Class <b>${esc(st.class)} – ${esc(st.section)}</b> · Username ${esc(st.username)} · Class incharge <b>${esc(p.incharge || '—')}</b>${st.active ? '' : ' · <span class="Absent">Inactive</span>'}</p>
+    <div class="grid">${statCards([['Attendance', a.overall.pct == null ? '—' : a.overall.pct + '%'], ['Overall marks', m.overall.pct == null ? '—' : m.overall.pct + '%'], ['Failed subjects', m.overall.failed.length], ['Fees & fines due', rs(p.fees.outstanding)]])}</div>
+    <h4>Result</h4>${typeBlocks}${testRows ? `<details style="margin-top:8px"><summary style="cursor:pointer;font-weight:600">All tests (${m.tests.length})</summary>${testRows}</details>` : ''}
+    <h4>Attendance</h4><div class="bx"><p style="margin:0 0 6px">Present <b>${cn.P}</b> · Absent <b>${cn.A}</b> · Leave <b>${cn.L}</b> · Overall ${a.overall.pct == null ? '—' : `<b class="${a.overall.pct < th ? 'Absent' : 'Present'}">${a.overall.pct}%</b> (required ${th}%)`}</p>
+      ${hbars(ms.map(k => ({ label: monLabel(k), value: by[k] ?? 0, txt: by[k] == null ? '—' : by[k] + '%' })), { max: 100, warn: th, line: th, fmt: v => v + '%' })}
+      ${a.recent.length ? `<p class="mut" style="margin:10px 0 4px">Recent absences / leaves</p><div class="sub-pills">${a.recent.map(r => `<span class="${r.status}">${fmtD(r.date)} · ${r.status}</span>`).join('')}</div>` : ''}</div>
+    <h4>Fees &amp; fines</h4><div class="bx">${p.fees.open.length ? p.fees.open.map(f => `<div class="bi"><span class="pill">${esc(f.kind)}</span> ${esc(f.title)}<span class="amt">${rs(f.balance)}</span></div>`).join('') + `<p class="tot">Total due <b>${rs(p.fees.outstanding)}</b></p>` : '<p style="margin:0">Nothing is due. ✓</p>'}</div>
+    <h4>Admission to board</h4><div class="bx">${ad ? `<span class="decs ${ad.final}">${adLab[ad.final]}</span> <span class="mut">${ad.has ? `${ad.failed} failed paper(s) in ${ad.basis === 'all' ? 'all tests' : esc(ad.basis)} · allowed up to ${ad.max_fail}${ad.failed_names.length ? ' · failed: ' + esc(ad.failed_names.join(', ')) : ''}` : `No ${ad.basis === 'all' ? '' : esc(ad.basis) + ' '}marks entered yet`}${ad.override ? ' · decided by admin' + (ad.note ? ': ' + esc(ad.note) : '') : ''}</span>` : '<span class="mut">Not available</span>'}</div>
+    ${p.pending_forms ? `<p class="mut">${p.pending_forms} form(s) not filled yet.</p>` : ''}
+    <div class="row" style="margin:16px 0 0;justify-content:flex-end"><button type="button" id="spPr">Print profile</button><button type="button" class="pri cancel">Close</button></div>`, 'wide prof');
+  $('.cancel', dlg).onclick = () => dlg.close();
+  $('#spPr', dlg).onclick = () => profilePrint(p);
+}
+function profilePrint(p) {
+  const st = p.student, a = p.attendance, m = p.marks, pass = m.pass_pct, ad = p.admission, cn = { P: 0, A: 0, L: 0 };
+  a.counts.forEach(c => { if (c.status === 'Absent') cn.A += c.n; else if (c.status === 'Leave') cn.L += c.n; else cn.P += c.n; });
+  const adLab = { send: 'Send to board', withhold: 'Hold back', nomarks: 'No marks yet' };
+  const tr = (...c) => `<tr>${c.map(x => `<td>${esc(x)}</td>`).join('')}</tr>`;
+  printDoc(`<!doctype html><html><head><meta charset="utf-8"><title>Student profile</title><style>
+    @page{size:A4;margin:12mm}body{font-family:Arial,Helvetica,sans-serif;color:#000;margin:0;font-size:12px}h1{text-align:center;font-size:19px;margin:0}h2{text-align:center;font-size:14px;margin:2px 0 10px;letter-spacing:1px}
+    h3{font-size:13px;margin:14px 0 4px;border-bottom:1px solid #000;padding-bottom:2px}table{width:100%;border-collapse:collapse;font-size:11px}th,td{border:1px solid #000;padding:3px 5px;text-align:left}th{background:#e6e6e6}.k{display:grid;grid-template-columns:1fr 1fr;gap:2px 20px}
+  </style></head><body><h1>${esc(COLLEGE)}</h1><h2>STUDENT PROFILE</h2>
+  <div class="k"><div><b>Name:</b> ${esc(st.name)}</div><div><b>Roll no:</b> ${esc(st.roll_no)}</div><div><b>Class:</b> ${esc(st.class)} – ${esc(st.section)}</div><div><b>Class incharge:</b> ${esc(p.incharge || '—')}</div><div><b>Attendance:</b> ${a.overall.pct == null ? '—' : a.overall.pct + '%'} (P ${cn.P} · A ${cn.A} · L ${cn.L})</div><div><b>Overall marks:</b> ${m.overall.pct == null ? '—' : m.overall.pct + '%'} (pass mark ${pass}%)</div></div>
+  <h3>Result by type of test</h3>${m.by_type.length ? `<table><thead><tr><th>Type</th><th>Overall %</th><th>Subjects</th><th>Failed</th></tr></thead><tbody>${m.by_type.map(t => tr(t.type, t.pct == null ? '' : t.pct + '%', t.subjects.map(s => `${s.name} ${s.pct}%`).join(', '), t.failed.join(', ') || '—')).join('')}</tbody></table>` : '<p>No marks entered.</p>'}
+  <h3>All tests</h3>${m.tests.length ? `<table><thead><tr><th>Date</th><th>Type</th><th>Test</th><th>Subject</th><th>Marks</th><th>%</th></tr></thead><tbody>${m.tests.map(t => tr(t.date, t.type, t.title, t.subject, t.absent ? 'Absent' : t.obtained == null ? '' : `${t.obtained}/${t.total}`, t.pct == null ? '' : t.pct + '%')).join('')}</tbody></table>` : '<p>—</p>'}
+  <h3>Fees &amp; fines</h3><p>Total due: <b>${rs(p.fees.outstanding)}</b>${p.fees.open.map(f => `<br>${esc(f.kind)}: ${esc(f.title)} — ${rs(f.balance)}`).join('')}</p>
+  <h3>Admission to board</h3><p>${ad ? `<b>${adLab[ad.final]}</b> — ${ad.has ? `${ad.failed} failed paper(s) in ${ad.basis === 'all' ? 'all tests' : esc(ad.basis)}, allowed up to ${ad.max_fail}` : 'no marks entered yet'}` : '—'}</p>
+  <p style="margin-top:30px">Printed on ${esc(fmtD(today()))}</p></body></html>`);
+}
+
+/* ───────────── principal dashboard ───────────── */
+function principalDash(d, news) {
+  AFTER.fn = wireSearch;
+  const t = d.today, f = d.fees, th = S.me.threshold, pass = d.pass_pct, secs = d.sections || [];
+  const pend = secs.filter(s => s.status !== 'marked'), pa = t.present + t.absent;
+  const stats = statCards([['Students', d.counts.students], ['Teachers', d.counts.teachers], ['Classes', d.counts.classes], ['Sections', d.counts.sections]]);
+  const attBox = chartCard("Teachers' attendance today", `<p style="margin:0 0 8px"><b>${secs.length - pend.length}</b> of <b>${secs.length}</b> classes are marked.</p>${pend.length
+    ? pend.slice(0, 8).map(s => `<div class="asg"><b>${esc(s.class)} – ${esc(s.section)}</b><span>${esc(s.teacher || 'No class incharge')}</span><span class="chip wait">${s.status === 'partial' ? 'Partly marked' : s.status === 'noincharge' ? 'No incharge' : 'Not marked'}</span></div>`).join('') + (pend.length > 8 ? `<p class="mut">…and ${pend.length - 8} more</p>` : '')
+    : '<p class="ok" style="margin:0">✓ Every class has marked attendance today.</p>'}<p style="margin:10px 0 0"><a href="#/attstatus">Open full status →</a></p>`, 'Today');
+  const attToday = chartCard("Today's attendance", t.total ? donut([{ label: 'Present', value: t.present, c: 'var(--ok)' }, { label: 'Absent', value: t.absent, c: 'var(--bad)' }, { label: 'Leave', value: t.leave, c: 'var(--mut)' }],
+    { center: pa ? Math.round(100 * t.present / pa) + '%' : '—', sub: 'present' }) : noData('No attendance marked today yet.'), `${t.total} records`);
+  const byClass = chartCard('Attendance by class', hbars((d.byClass || []).filter(r => r.pct != null).map(r => ({ label: 'Class ' + r.label, value: r.pct })), { max: 100, warn: th, line: th, fmt: v => v + '%', empty: 'No attendance data yet.' }), 'Last 30 days');
+  const low = chartCard('Low attendance', d.lowAtt && d.lowAtt.length ? d.lowAtt.map(s => `<div class="ml"><b>${stuLink(s.id, s.name)}</b><small>${esc(s.class)} – ${esc(s.section)}</small><span class="Absent">${s.pct}%</span></div>`).join('') : '<p style="color:var(--mut)">All students are above the required attendance.</p>', `Below ${th}%`);
+  const prog = chartCard('Class results', (d.progress || []).length ? hbars(d.progress.map(r => ({ label: `${r.class} – ${r.section}`, value: r.avg_pct, c: r.avg_pct < pass ? 'var(--bad)' : 'var(--btn2)', txt: `${r.avg_pct}% · ${r.failed_students} failing` })), { max: 100 }) + '<p style="margin:10px 0 0"><a href="#/progress">Open class progress →</a></p>' : noData('No marks have been entered yet.'), 'Average % · students failing a paper');
+  const feeCls = chartCard('Outstanding fees by class', hbars((d.feeByClass || []).map(r => ({ label: 'Class ' + r.label, value: r.n, c: 'var(--gold)' })), { fmt: rs, empty: 'No outstanding dues.' }), 'Rs');
+  return hello('Here is how the college is doing today.') + searchCard() + `<div class="grid">${stats}</div>
+    <div class="g2">${attBox}${attToday}</div><div class="g2">${attTrendCard(d.trend)}${byClass}</div><div class="g2">${prog}${low}</div>
+    <h3 class="sect">Fees &amp; fines</h3><div class="g3">${feeDonutCard(f)}${feeCls}${feeKindsCard(d.feeKinds)}</div><p style="margin:-4px 0 18px"><a href="#/defaulters">See the list of defaulters →</a></p>` + upcoming(d) + news;
+}
+
 /* ───────────── pages, navigation, router ───────────── */
-const ALL = ['admin', 'teacher', 'student', 'accounts'], A = ['admin'], FEEROLES = ['admin', 'accounts'];
+const ALL = ['admin', 'teacher', 'student', 'accounts', 'principal'], A = ['admin'], FEEROLES = ['admin', 'accounts'];
 const PAGES = {
   dashboard: { roles: ALL, fn: dash },
   students: { roles: A, fn: accounts('student') },
@@ -2539,18 +3113,24 @@ const PAGES = {
   assignments: { roles: A, fn: teachingPage },
   incharge: { roles: A, fn: inchargePage },
   attendance: { roles: A, fn: attAdmin },
-  reports: { roles: A, fn: reportsPage },
+  reports: { roles: ['admin', 'principal'], fn: reportsPage },
   print: { roles: ['admin', 'teacher'], fn: printPage },
   fees: { roles: FEEROLES, fn: feesPage },
   forms: { roles: A, fn: formsAdmin },
   'form-responses': { roles: A, fn: formResponses },
-  announcements: { roles: ['admin', 'teacher', 'student'], fn: () => S.me.role === 'admin' ? annAdmin() : feedPage() },
+  announcements: { roles: ['admin', 'teacher', 'student', 'principal'], fn: () => S.me.role === 'admin' ? annAdmin() : feedPage() },
   exams: { roles: A, fn: examsPage },
-  notifications: { roles: ['admin', 'teacher', 'student'], fn: notifPage },
+  notifications: { roles: ['admin', 'teacher', 'student', 'principal'], fn: notifPage },
   settings: { roles: A, fn: settingsPage },
   audit: { roles: A, fn: auditPage },
   mark: { roles: ['teacher', 'admin'], fn: markPage },
-  timetable: { roles: ['admin', 'teacher', 'student'], fn: timetablePage },
+  timetable: { roles: ['admin', 'teacher', 'student', 'principal'], fn: timetablePage },
+  marks: { roles: ['admin', 'principal', 'teacher'], fn: marksPage },
+  progress: { roles: ['admin', 'principal', 'teacher'], fn: progressPage },
+  admissions: { roles: ['admin', 'principal'], fn: admissionsPage },
+  attstatus: { roles: ['admin', 'principal'], fn: attStatusPage },
+  defaulters: { roles: ['admin', 'principal'], fn: defaultersPage },
+  setup: { roles: A, fn: setupPage },
   fines: { roles: ['teacher'], fn: finesPage },
   'my-attendance': { roles: ['student'], fn: myAtt },
   'my-fees': { roles: ['student'], fn: myFeesPage },
@@ -2559,10 +3139,11 @@ const PAGES = {
 const NAV = {
   admin: [['dashboard', 'Dashboard'], ['students', 'Students'], ['teachers', 'Teachers'], ['feestaff', 'Fee accounts'], ['users', 'All accounts'], ['classes', 'Classes'], ['sections', 'Sections'], ['subjects', 'Subjects'],
     ['assignments', 'Assignments'], ['incharge', 'Class incharge'], ['attendance', 'Attendance'], ['mark', 'Mark attendance'], ['reports', 'Reports'], ['print', 'Print sheets'], ['fees', 'Fees & fines'], ['forms', 'Admission forms'],
-    ['announcements', 'Announcements'], ['exams', 'Exams'], ['timetable', 'Timetable'], ['notifications', 'Notifications'], ['settings', 'Settings'], ['audit', 'Audit log']],
-  teacher: [['dashboard', 'Dashboard'], ['timetable', 'Timetable'], ['mark', 'Mark attendance'], ['print', 'Print sheets'], ['fines', 'Fines'], ['announcements', 'Announcements'], ['notifications', 'Notifications']],
+    ['announcements', 'Announcements'], ['exams', 'Exams'], ['marks', 'Marks'], ['progress', 'Class progress'], ['admissions', 'Admissions'], ['attstatus', 'Attendance status'], ['timetable', 'Timetable'], ['notifications', 'Notifications'], ['settings', 'Settings'], ['audit', 'Audit log']],
+  teacher: [['dashboard', 'Dashboard'], ['timetable', 'Timetable'], ['marks', 'Marks'], ['progress', 'Class progress'], ['mark', 'Mark attendance'], ['print', 'Print sheets'], ['fines', 'Fines'], ['announcements', 'Announcements'], ['notifications', 'Notifications']],
   student: [['dashboard', 'Dashboard'], ['my-attendance', 'My attendance'], ['timetable', 'Timetable'], ['my-fees', 'My fees'], ['my-forms', 'Forms'], ['announcements', 'Announcements'], ['notifications', 'Notifications']],
-  accounts: [['dashboard', 'Dashboard'], ['fees', 'Fee records']]
+  accounts: [['dashboard', 'Dashboard'], ['fees', 'Fee records']],
+  principal: [['dashboard', 'Dashboard'], ['attstatus', 'Attendance status'], ['reports', 'Attendance reports'], ['progress', 'Class progress'], ['marks', 'Marks'], ['admissions', 'Admissions'], ['timetable', 'Timetable'], ['defaulters', 'Fees & fines'], ['announcements', 'Announcements'], ['notifications', 'Notifications']]
 };
 
 function badge() {

@@ -3,7 +3,7 @@ const path = require('path');
 const express=require('express'),session=require('express-session'),helmet=require('helmet'),bcrypt=require('bcryptjs'),crypto=require('crypto'),Database=require('better-sqlite3');
 const db=new Database(process.env.DB||'college.db');db.pragma('foreign_keys=ON');db.pragma('journal_mode=WAL');
 db.exec(`
-CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT UNIQUE NOT NULL COLLATE NOCASE,name TEXT NOT NULL,hash TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN('admin','teacher','student','accounts')),active INTEGER NOT NULL DEFAULT 1,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT UNIQUE NOT NULL COLLATE NOCASE,name TEXT NOT NULL,hash TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN('admin','teacher','student','accounts','principal')),active INTEGER NOT NULL DEFAULT 1,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS classes(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL);
 CREATE TABLE IF NOT EXISTS sections(id INTEGER PRIMARY KEY,class_id INTEGER NOT NULL REFERENCES classes(id),name TEXT NOT NULL,UNIQUE(class_id,name));
 CREATE TABLE IF NOT EXISTS subjects(id INTEGER PRIMARY KEY,name TEXT UNIQUE NOT NULL);
@@ -24,21 +24,28 @@ CREATE INDEX IF NOT EXISTS ix_fp_charge ON fee_payments(charge_id);
 CREATE TABLE IF NOT EXISTS forms(id INTEGER PRIMARY KEY,title TEXT NOT NULL,description TEXT,class_id INTEGER NOT NULL REFERENCES classes(id),section_id INTEGER REFERENCES sections(id),fields TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Draft' CHECK(status IN('Draft','Published','Closed')),deadline TEXT,created_by INTEGER REFERENCES users(id),created_at TEXT DEFAULT CURRENT_TIMESTAMP,published_at TEXT);
 CREATE TABLE IF NOT EXISTS form_responses(id INTEGER PRIMARY KEY,form_id INTEGER NOT NULL REFERENCES forms(id) ON DELETE CASCADE,student_id INTEGER NOT NULL REFERENCES users(id),data TEXT NOT NULL,submitted_at TEXT DEFAULT CURRENT_TIMESTAMP,updated_at TEXT,UNIQUE(form_id,student_id));
 INSERT OR IGNORE INTO settings VALUES('attendance_threshold','75');
+CREATE TABLE IF NOT EXISTS assessments(id INTEGER PRIMARY KEY,title TEXT NOT NULL,type TEXT NOT NULL,class_id INTEGER NOT NULL REFERENCES classes(id),section_id INTEGER NOT NULL REFERENCES sections(id),subject_id INTEGER NOT NULL REFERENCES subjects(id),total INTEGER NOT NULL CHECK(total>0),date TEXT NOT NULL,created_by INTEGER REFERENCES users(id),created_at TEXT DEFAULT CURRENT_TIMESTAMP,UNIQUE(title,type,class_id,section_id,subject_id));
+CREATE TABLE IF NOT EXISTS marks(assessment_id INTEGER NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,student_id INTEGER NOT NULL REFERENCES users(id),obtained REAL,absent INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(assessment_id,student_id));
+CREATE INDEX IF NOT EXISTS ix_marks_student ON marks(student_id);
+CREATE TABLE IF NOT EXISTS adm_override(student_id INTEGER PRIMARY KEY REFERENCES users(id),decision TEXT NOT NULL CHECK(decision IN('allow','withhold')),note TEXT,by_user INTEGER,at TEXT DEFAULT CURRENT_TIMESTAMP);
+INSERT OR IGNORE INTO settings VALUES('pass_pct','33');
+INSERT OR IGNORE INTO settings VALUES('adm_basis','Send-up');
+INSERT OR IGNORE INTO settings VALUES('adm_max_fail','2');
 `);
 
 // ---- one-time migration: old databases only allowed 3 roles; rebuild users table so the new 'accounts' role is accepted ----
 {
   const def=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
-  if(def&&!def.sql.includes("'accounts'")){
+  if(def&&!def.sql.includes("'principal'")){
     db.pragma('foreign_keys=OFF');
     try{
       db.transaction(()=>{
-        db.exec(`CREATE TABLE users_new(id INTEGER PRIMARY KEY,username TEXT UNIQUE NOT NULL COLLATE NOCASE,name TEXT NOT NULL,hash TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN('admin','teacher','student','accounts')),active INTEGER NOT NULL DEFAULT 1,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        db.exec(`CREATE TABLE users_new(id INTEGER PRIMARY KEY,username TEXT UNIQUE NOT NULL COLLATE NOCASE,name TEXT NOT NULL,hash TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN('admin','teacher','student','accounts','principal')),active INTEGER NOT NULL DEFAULT 1,created_at TEXT DEFAULT CURRENT_TIMESTAMP);
           INSERT INTO users_new(id,username,name,hash,role,active,created_at) SELECT id,username,name,hash,role,active,created_at FROM users;
           DROP TABLE users;
           ALTER TABLE users_new RENAME TO users;`);
       })();
-      console.log('Database upgraded: fee accounts role enabled.');
+      console.log('Database upgraded: fee accounts and principal roles enabled.');
     }finally{db.pragma('foreign_keys=ON')}
   }
 }
@@ -52,6 +59,11 @@ if(!db.prepare('SELECT 1 FROM users').get()){
 if(!db.prepare("SELECT 1 FROM users WHERE role='accounts'").get()&&!db.prepare("SELECT 1 FROM users WHERE username='fee'").get()){
   db.prepare("INSERT INTO users(username,name,hash,role) VALUES('fee','Fee Accounts',?,'accounts')").run(bcrypt.hashSync('12345678',12));
   console.log('\n=== FEE ACCOUNTS LOGIN === username: fee  password: 12345678  (change it after first login)\n');
+}
+// default principal login (created only if no principal exists yet; the admin can change the username/password later)
+if(!db.prepare("SELECT 1 FROM users WHERE role='principal'").get()&&!db.prepare("SELECT 1 FROM users WHERE username='principal'").get()){
+  db.prepare("INSERT INTO users(username,name,hash,role) VALUES('principal','Principal',?,'principal')").run(bcrypt.hashSync('12345678',12));
+  console.log('\n=== PRINCIPAL LOGIN === username: principal  password: 12345678  (change it after first login)\n');
 }
 const q=(s,...a)=>db.prepare(s).all(...a),one=(s,...a)=>db.prepare(s).get(...a),run=(s,...a)=>db.prepare(s).run(...a);
 // Attendance is taken once a day for the whole class by its class incharge. It is stored under one hidden system subject.
@@ -114,6 +126,8 @@ app.use('/api',(req,res,next)=>{
 const auth=(...roles)=>(req,res,next)=>!req.user?res.status(401).json({error:'Please sign in'}):roles.length&&!roles.includes(req.user.role)?res.status(403).json({error:'Not allowed'}):next();
 const admin=auth('admin');
 const feeStaff=auth('admin','accounts');
+const view=auth('admin','principal');                 // read-only pages shared by admin and principal
+const feeView=auth('admin','accounts','principal');
 
 // ---- auth ----
 const tries=new Map();
@@ -143,7 +157,7 @@ const userBody=(b,isNew)=>{
   const o={username:String(b.username||'').trim(),name:String(b.name||'').trim(),role:b.role};
   if(!/^[a-z0-9._-]{3,30}$/i.test(o.username))bad('Username: 3–30 letters, numbers, dot, dash or underscore');
   if(o.name.length<2)bad('Name is required');
-  if(!['admin','teacher','student','accounts'].includes(o.role))bad('Invalid role');
+  if(!['admin','teacher','student','accounts','principal'].includes(o.role))bad('Invalid role');
   if(o.role==='student'){Object.assign(o,{roll_no:String(b.roll_no||'').trim(),class_id:+b.class_id,section_id:+b.section_id});
     if(!o.roll_no||!o.class_id||!o.section_id)bad('Roll number, class and section are required for students');section_ok(o.class_id,o.section_id)}
   return o;
@@ -317,7 +331,7 @@ app.delete('/api/r/:n/:id',admin,(req,res)=>{const n=req.params.n;if(!R[n])bad('
 
 // ---- per-user academic context (drives announcements, exams, notifications) ----
 function ctx(u){
-  if(u.role==='admin')return{u,admin:1};
+  if(u.role==='admin'||u.role==='principal')return{u,admin:1};
   const rows=u.role==='student'?q(`SELECT t.subject_id,s.class_id,s.section_id FROM students s LEFT JOIN teaching t ON t.class_id=s.class_id AND t.section_id=s.section_id WHERE s.user_id=?`,u.id)
     :q('SELECT subject_id,class_id,section_id FROM teaching WHERE teacher_id=?',u.id);
   const set=k=>new Set(rows.map(r=>r[k]).filter(x=>x!=null));
@@ -350,9 +364,9 @@ function feed(u){
   return{announcements:q('SELECT a.*,u.name author FROM announcements a LEFT JOIN users u ON u.id=a.created_by WHERE (?=1 OR (publish_at<=? AND (expires_at IS NULL OR expires_at>=?))) ORDER BY publish_at DESC,id DESC',u.role==='admin'?1:0,d,d).filter(a=>sees(c,a)),
     exams:q('SELECT * FROM exams ORDER BY date,time').filter(e=>examSees(c,e))};
 }
-app.get('/api/feed',auth('admin','teacher','student'),(req,res)=>res.json(feed(req.user)));
+app.get('/api/feed',auth('admin','teacher','student','principal'),(req,res)=>res.json(feed(req.user)));
 app.get('/api/lookups',auth(),(req,res)=>{ // names only; no private data
-  const a=req.user.role==='admin';
+  const a=req.user.role==='admin'||req.user.role==='principal';
   res.json({classes:q('SELECT * FROM classes ORDER BY name'),sections:q('SELECT * FROM sections ORDER BY class_id,name'),subjects:q('SELECT * FROM subjects WHERE id!=? ORDER BY name',DAILY),
     teachers:a?q("SELECT id,name FROM users WHERE role='teacher' AND active=1 ORDER BY name"):[]});
 });
@@ -441,7 +455,7 @@ app.get('/api/attendance',admin,(req,res)=>{
 app.put('/api/attendance/:id',admin,(req,res)=>{if(!STATUS.includes(req.body.status))bad('Invalid status');
   run('UPDATE attendance SET status=? WHERE id=?',req.body.status,req.params.id);log(req,'attendance.correct',req.params.id+' '+req.body.status);res.json({ok:1})});
 app.delete('/api/attendance/:id',admin,(req,res)=>{run('DELETE FROM attendance WHERE id=?',req.params.id);log(req,'attendance.delete',req.params.id);res.json({ok:1})});
-app.get('/api/reports/attendance',admin,(req,res)=>{
+app.get('/api/reports/attendance',view,(req,res)=>{
   const G={daily:['a.date','a.date'],monthly:['substr(a.date,1,7)','substr(a.date,1,7)'],class:["c.name||' / '||s.name","c.name||' / '||s.name"],student:['u.name||\' (\'||a.student_id||\')\'','u.name||\' (\'||a.student_id||\')\'']}[req.query.group];
   if(!G)bad('Unknown report');const w=['a.subject_id=?'],p=[DAILY];if(req.query.from){w.push('a.date>=?');p.push(req.query.from)}if(req.query.to){w.push('a.date<=?');p.push(req.query.to)}
   res.json({threshold:threshold(),rows:q(`SELECT ${G[0]} label,COUNT(*) total,SUM(a.status='Present') present,SUM(a.status='Absent') absent,SUM(a.status='Leave') leave,${PCT} pct
@@ -463,9 +477,9 @@ const stu=id=>one("SELECT u.id,u.name,st.class_id,st.section_id FROM users u JOI
 const feeSummary=()=>({...one(`SELECT COALESCE(SUM(amount),0) charged,COALESCE(SUM(paid),0) collected,COALESCE(SUM(amount-paid),0) outstanding,COUNT(DISTINCT CASE WHEN amount>paid THEN student_id END) defaulters
   FROM (SELECT f.student_id,f.amount,${PAID} paid FROM fee_charges f)`),today:one('SELECT COALESCE(SUM(amount),0) n FROM fee_payments WHERE paid_at=?',today()).n});
 
-app.get('/api/fees/students',feeStaff,(req,res)=>res.json(q(`SELECT u.id,u.name,st.roll_no,st.class_id,st.section_id FROM students st JOIN users u ON u.id=st.user_id WHERE u.active=1 ORDER BY st.class_id,st.section_id,st.roll_no+0,st.roll_no`)));
-app.get('/api/fees/summary',feeStaff,(req,res)=>res.json(feeSummary()));
-app.get('/api/fees',feeStaff,(req,res)=>{
+app.get('/api/fees/students',feeView,(req,res)=>res.json(q(`SELECT u.id,u.name,st.roll_no,st.class_id,st.section_id FROM students st JOIN users u ON u.id=st.user_id WHERE u.active=1 ORDER BY st.class_id,st.section_id,st.roll_no+0,st.roll_no`)));
+app.get('/api/fees/summary',feeView,(req,res)=>res.json(feeSummary()));
+app.get('/api/fees',feeView,(req,res)=>{
   const w=[],p=[];
   for(const k of['class_id','section_id','student_id'])if(req.query[k]){w.push(`${k}=?`);p.push(+req.query[k])}
   if(KINDS.includes(req.query.kind)){w.push('kind=?');p.push(req.query.kind)}
@@ -671,6 +685,24 @@ app.get('/api/dashboard',auth(),(req,res)=>{
     recent:q(`SELECT p.paid_at,p.amount,p.method,f.title,u.name student FROM fee_payments p JOIN fee_charges f ON f.id=p.charge_id JOIN users u ON u.id=f.student_id ORDER BY p.id DESC LIMIT 8`)});
   const f=feed(u),d=today(),up=a=>a.filter(x=>x.date>=d).slice(0,5);
   const base={announcements:f.announcements.slice(0,5),exams:up(f.exams),unread:one('SELECT COUNT(*) n FROM notification_recipients WHERE user_id=? AND read_at IS NULL',u.id).n};
+  if(u.role==='principal'){
+    const n=t=>one(`SELECT COUNT(*) n FROM ${t}`).n;
+    const st=q(`SELECT s.id,c.name class,s.name section,
+      (SELECT t.name FROM class_incharge i JOIN users t ON t.id=i.teacher_id WHERE i.class_id=s.class_id AND i.section_id=s.id) teacher,
+      (SELECT COUNT(*) FROM students x JOIN users y ON y.id=x.user_id WHERE y.active=1 AND x.class_id=s.class_id AND x.section_id=s.id) students,
+      (SELECT COUNT(*) FROM attendance a WHERE a.class_id=s.class_id AND a.section_id=s.id AND a.subject_id=? AND a.date=?) marked
+      FROM sections s JOIN classes c ON c.id=s.class_id ORDER BY c.name,s.name`,DAILY,d).filter(r=>r.students>0);
+    const fc=feeCharts();
+    return res.json({...base,role:'principal',counts:{students:one("SELECT COUNT(*) n FROM users WHERE role='student'").n,teachers:one("SELECT COUNT(*) n FROM users WHERE role='teacher'").n,classes:n('classes'),sections:n('sections')},
+      today:one(`SELECT COUNT(*) total,COALESCE(SUM(status='Present'),0) present,COALESCE(SUM(status='Absent'),0) absent,COALESCE(SUM(status='Leave'),0) leave FROM attendance WHERE date=? AND subject_id=?`,d,DAILY),
+      sections:st.map(r=>({class:r.class,section:r.section,teacher:r.teacher,students:r.students,marked:r.marked,status:!r.teacher?'noincharge':r.marked>=r.students?'marked':r.marked>0?'partial':'pending'})),
+      trend:attTrend('',[]),
+      byClass:q(`SELECT c.name label,${PCT} pct FROM attendance a JOIN classes c ON c.id=a.class_id WHERE a.subject_id=? AND a.date>=? GROUP BY c.id ORDER BY c.name`,DAILY,ago(29)),
+      lowAtt:q(`SELECT u.id,u.name,c.name class,s.name section,${PCT} pct FROM attendance a JOIN users u ON u.id=a.student_id JOIN students st ON st.user_id=u.id JOIN classes c ON c.id=st.class_id JOIN sections s ON s.id=st.section_id WHERE u.active=1 AND a.subject_id=? GROUP BY a.student_id HAVING pct IS NOT NULL AND pct<? ORDER BY pct LIMIT 8`,DAILY,threshold()),
+      fees:feeSummary(),feeByClass:q(`SELECT class label,SUM(balance) n FROM (${CHX}) WHERE balance>0 GROUP BY class_id ORDER BY class`),feeKinds:fc.kinds,
+      pass_pct:passPct(),
+      progress:q('SELECT s.id section_id,s.class_id,c.name class,s.name section FROM sections s JOIN classes c ON c.id=s.class_id ORDER BY c.name,s.name').map(r=>{const p=progress(r.class_id,r.section_id,'',null).summary;return{class:r.class,section:r.section,students:p.students,with_marks:p.with_marks,failed_students:p.failed_students,avg_pct:p.avg_pct}}).filter(r=>r.with_marks)});
+  }
   if(u.role==='admin'){
     const n=t=>one(`SELECT COUNT(*) n FROM ${t}`).n,teachers=one("SELECT COUNT(*) n FROM users WHERE role='teacher'").n,students=one("SELECT COUNT(*) n FROM users WHERE role='student'").n;
     const steps=[['Create classes',n('classes')>0,'classes'],['Create sections',n('sections')>0,'sections'],['Create subjects',n('subjects')>1,'subjects'],['Add teachers',teachers>0,'teachers'],
@@ -821,6 +853,86 @@ app.post('/api/chat',auth('student','teacher'),async(req,res,next)=>{
   }catch(e){next(e)}
 });
 
+// ---- quick setup: bulk-create classes, sections, subjects, teachers, assignments, incharges and students in one go ----
+// Body: {dry, classes:[{class,section}], subjects:[name], teachers:[{name,username?,password?}],
+//        assignments:[{teacher,subject,class,section}], incharge:[{teacher,class,section}], students:[{name,roll_no,class,section,username?,password?}]}
+// Everything runs in ONE transaction: if any row is wrong nothing is saved. dry:true only checks and reports what would happen.
+// Rows that already exist are skipped (so the same file can be uploaded again safely).
+app.post('/api/setup/import',admin,(req,res)=>{
+  const b=req.body||{},arr=k=>Array.isArray(b[k])?b[k]:[];
+  const L={classes:arr('classes'),subjects:arr('subjects'),teachers:arr('teachers'),assignments:arr('assignments'),incharge:arr('incharge'),students:arr('students')};
+  if(Object.values(L).every(a=>!a.length))bad('Nothing to import. Fill at least one list.');
+  for(const [k,a] of Object.entries(L))if(a.length>(k==='students'?1500:600))bad(`Too many rows in "${k}" (max ${k==='students'?1500:600} at a time)`);
+  const errors=[],err=(sheet,row,msg)=>errors.push({sheet,row,msg});
+  const made={classes:0,sections:0,subjects:0,teachers:0,assignments:0,incharge:0,students:0},skipped={classes:0,sections:0,subjects:0,teachers:0,assignments:0,incharge:0,students:0};
+  const creds=[],hashes=new Map(),hashOf=p=>{if(!hashes.has(p))hashes.set(p,bcrypt.hashSync(p,12));return hashes.get(p)};
+  const T=s=>String(s==null?'':s).trim(),lc=s=>T(s).toLowerCase();
+  const takenU=u=>!!one('SELECT 1 FROM users WHERE username=?',u);
+  const newUser=(name,given,pass,role)=>{
+    let u=T(given),p=T(pass);
+    if(u){if(!/^[a-z0-9._-]{3,30}$/i.test(u))throw new Error(`Invalid username "${u}" (3–30 letters, numbers, dot, dash, underscore)`);if(takenU(u))throw new Error(`Username "${u}" is already used`)}
+    else{const base=slugName(name);u=base;let n=1;while(takenU(u)){n++;u=base+n}}
+    if(!p)p=DEFAULT_PASS;else if(p.length<8)throw new Error('Password must be at least 8 characters');
+    const id=run('INSERT INTO users(username,name,hash,role) VALUES(?,?,?,?)',u,name,hashOf(p),role).lastInsertRowid;
+    creds.push({role,name,username:u,password:p});return id;
+  };
+  const classId=n=>(one('SELECT id FROM classes WHERE name=? COLLATE NOCASE',n)||{}).id;
+  const secId=(c,n)=>(one('SELECT id FROM sections WHERE class_id=? AND name=? COLLATE NOCASE',c,n)||{}).id;
+  const secList=(c,txt)=>{const t=T(txt);if(!t||/^(all|\*)$/i.test(t))return q('SELECT id,name FROM sections WHERE class_id=? ORDER BY name',c);
+    return t.split(/[,;&/]+|\s+and\s+/i).map(T).filter(Boolean).map(n=>({id:secId(c,n),name:n}))};
+  const teacherOf=n=>{const k=lc(n);return one("SELECT id FROM users WHERE role='teacher' AND (lower(name)=? OR lower(username)=?)",k,k)};
+  class Stop extends Error{}
+  const newCls=new Set();
+  try{db.transaction(()=>{
+    L.classes.forEach((r,i)=>{const row=i+2,c=T(r.class),s=T(r.section);
+      if(!c){err('Classes',row,'Class name is required');return}
+      if(c.length>40||s.length>40){err('Classes',row,'Name is too long');return}
+      let id=classId(c);if(id){if(!newCls.has(id))skipped.classes++}else{id=run('INSERT INTO classes(name) VALUES(?)',c).lastInsertRowid;newCls.add(id);made.classes++}
+      if(s){if(secId(id,s))skipped.sections++;else{run('INSERT INTO sections(class_id,name) VALUES(?,?)',id,s);made.sections++}}});
+    L.subjects.forEach((r,i)=>{const row=i+2,n=T(typeof r==='object'&&r?r.name:r);
+      if(!n){err('Subjects',row,'Subject name is required');return}
+      if(lc(n)==='daily'||lc(n)==='daily attendance'){err('Subjects',row,'This name is reserved by the system');return}
+      if(one('SELECT 1 FROM subjects WHERE name=? COLLATE NOCASE',n))skipped.subjects++;else{run('INSERT INTO subjects(name) VALUES(?)',n);made.subjects++}});
+    L.teachers.forEach((r,i)=>{const row=i+2,n=T(r.name);
+      if(!n){err('Teachers',row,'Teacher name is required');return}
+      if(n.length<2){err('Teachers',row,'Name is too short');return}
+      if(teacherOf(n)){skipped.teachers++;return}
+      try{newUser(n,r.username,r.password,'teacher');made.teachers++}catch(e){err('Teachers',row,e.message)}});
+    L.assignments.forEach((r,i)=>{const row=i+2,tn=T(r.teacher),sn=T(r.subject),cn=T(r.class);
+      if(!tn||!sn||!cn){err('Assignments',row,'Teacher, Subject and Class are required');return}
+      const t=teacherOf(tn);if(!t){err('Assignments',row,`Teacher "${tn}" not found (add them in the Teachers list)`);return}
+      const s=one('SELECT id FROM subjects WHERE name=? COLLATE NOCASE',sn);if(!s){err('Assignments',row,`Subject "${sn}" not found (add it in the Subjects list)`);return}
+      const c=classId(cn);if(!c){err('Assignments',row,`Class "${cn}" not found`);return}
+      const secs=secList(c,r.section);if(!secs.length){err('Assignments',row,`Class "${cn}" has no sections yet`);return}
+      for(const sec of secs){if(!sec.id){err('Assignments',row,`Section "${sec.name}" does not exist in ${cn}`);continue}
+        if(one('SELECT 1 FROM teaching WHERE teacher_id=? AND subject_id=? AND class_id=? AND section_id=?',t.id,s.id,c,sec.id))skipped.assignments++;
+        else{run('INSERT INTO teaching(teacher_id,subject_id,class_id,section_id) VALUES(?,?,?,?)',t.id,s.id,c,sec.id);made.assignments++}}});
+    L.incharge.forEach((r,i)=>{const row=i+2,tn=T(r.teacher),cn=T(r.class);
+      if(!tn||!cn||!T(r.section)){err('Class incharge',row,'Teacher, Class and Section are required');return}
+      const t=teacherOf(tn);if(!t){err('Class incharge',row,`Teacher "${tn}" not found`);return}
+      const c=classId(cn);if(!c){err('Class incharge',row,`Class "${cn}" not found`);return}
+      const sid=secId(c,T(r.section));if(!sid){err('Class incharge',row,`Section "${T(r.section)}" does not exist in ${cn}`);return}
+      const ex=one('SELECT teacher_id FROM class_incharge WHERE class_id=? AND section_id=?',c,sid);
+      if(ex){if(ex.teacher_id===t.id)skipped.incharge++;else err('Class incharge',row,`${cn} ${T(r.section)} already has a different class incharge`);return}
+      run('INSERT INTO class_incharge(teacher_id,class_id,section_id) VALUES(?,?,?)',t.id,c,sid);made.incharge++});
+    const seenRoll=new Set();
+    L.students.forEach((r,i)=>{const row=i+2,n=T(r.name),roll=T(r.roll_no),cn=T(r.class),sn=T(r.section);
+      if(!n||!roll||!cn||!sn){err('Students',row,'Name, Roll No, Class and Section are required');return}
+      const c=classId(cn);if(!c){err('Students',row,`Class "${cn}" not found`);return}
+      const sid=secId(c,sn);if(!sid){err('Students',row,`Section "${sn}" does not exist in ${cn}`);return}
+      const key=`${c}-${sid}-${roll.toLowerCase()}`;
+      if(seenRoll.has(key)){err('Students',row,`Roll number ${roll} appears twice in this section`);return}seenRoll.add(key);
+      if(one('SELECT 1 FROM students WHERE roll_no=? AND class_id=? AND section_id=?',roll,c,sid)){skipped.students++;return}
+      try{const id=newUser(n,r.username,r.password,'student');run('INSERT INTO students VALUES(?,?,?,?)',id,roll,c,sid);made.students++;creds[creds.length-1].roll_no=roll;creds[creds.length-1].class=cn;creds[creds.length-1].section=sn}
+      catch(e){err('Students',row,e.message)}});
+    if(errors.length||b.dry)throw new Stop();
+  })()}catch(e){if(!(e instanceof Stop))throw e}
+  if(errors.length)return res.json({ok:false,errors:errors.slice(0,200),more:Math.max(0,errors.length-200)});
+  if(b.dry)return res.json({ok:true,dry:true,made,skipped});
+  log(req,'setup.import',Object.entries(made).filter(([,v])=>v).map(([k,v])=>`${k}:${v}`).join(' '));
+  res.json({ok:true,made,skipped,creds});
+});
+
 // ---- timetable ----
 const DAYN=['','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'],HHMM=/^([01]\d|2[0-3]):[0-5]\d$/;
 const ttDays=()=>String((one("SELECT value v FROM settings WHERE key='tt_days'")||{}).v||'1,2,3,4,5,6').split(',').map(Number).filter(d=>d>=1&&d<=7);
@@ -828,7 +940,7 @@ const ttSlots=()=>q('SELECT id,pos,label,start_time,end_time,is_break FROM timet
 const ttRows=(where,...p)=>q(`SELECT e.id,e.class_id,e.section_id,e.day,e.slot_id,e.subject_id,e.teacher_id,c.name class,s.name section,j.name subject,t.name teacher
   FROM timetable_entries e JOIN classes c ON c.id=e.class_id JOIN sections s ON s.id=e.section_id JOIN subjects j ON j.id=e.subject_id LEFT JOIN users t ON t.id=e.teacher_id WHERE ${where}`,...p);
 // slots (periods + breaks) and school days: visible to everyone who has a timetable, changed only by the admin
-app.get('/api/timetable/config',auth('admin','teacher','student'),(req,res)=>res.json({slots:ttSlots(),days:ttDays()}));
+app.get('/api/timetable/config',auth('admin','teacher','student','principal'),(req,res)=>res.json({slots:ttSlots(),days:ttDays()}));
 app.put('/api/timetable/config',admin,(req,res)=>{
   const sl=req.body.slots,days=req.body.days;
   if(!Array.isArray(sl)||!sl.length)bad('Add at least one period');
@@ -862,12 +974,12 @@ app.put('/api/timetable/config',admin,(req,res)=>{
   log(req,'timetable.config',`${out.length} slots, days ${dd.join(',')}`);res.json({ok:1});
 });
 // how many lessons each class/section already has (for the selector)
-app.get('/api/timetable/summary',admin,(req,res)=>res.json(q('SELECT class_id,section_id,COUNT(*) n FROM timetable_entries GROUP BY class_id,section_id')));
+app.get('/api/timetable/summary',view,(req,res)=>res.json(q('SELECT class_id,section_id,COUNT(*) n FROM timetable_entries GROUP BY class_id,section_id')));
 // lessons of other classes, so the editor can show which teachers are already busy at a given time
 app.get('/api/timetable/busy',admin,(req,res)=>res.json(q(`SELECT e.teacher_id,e.day,e.slot_id,c.name class,s.name section FROM timetable_entries e JOIN classes c ON c.id=e.class_id JOIN sections s ON s.id=e.section_id
   WHERE e.teacher_id IS NOT NULL AND NOT (e.class_id=? AND e.section_id=?)`,+req.query.class_id||0,+req.query.section_id||0)));
 // one class: admin picks any class, a student always gets their own
-app.get('/api/timetable/class',auth('admin','student'),(req,res)=>{
+app.get('/api/timetable/class',auth('admin','student','principal'),(req,res)=>{
   let c=+req.query.class_id,s=+req.query.section_id;
   if(req.user.role==='student'){const st=one('SELECT class_id,section_id FROM students WHERE user_id=?',req.user.id);if(!st)bad('Student record not found',404);c=st.class_id;s=st.section_id}
   if(!c||!s)bad('Select a class and section');
@@ -875,7 +987,7 @@ app.get('/api/timetable/class',auth('admin','student'),(req,res)=>{
   res.json({...info,class_id:c,section_id:s,slots:ttSlots(),days:ttDays(),entries:ttRows('e.class_id=? AND e.section_id=?',c,s)});
 });
 // one teacher: a teacher always gets their own, the admin picks
-app.get('/api/timetable/teacher',auth('admin','teacher'),(req,res)=>{
+app.get('/api/timetable/teacher',auth('admin','teacher','principal'),(req,res)=>{
   const tid=req.user.role==='teacher'?req.user.id:+req.query.teacher_id;
   const t=one("SELECT id,name FROM users WHERE id=? AND role='teacher'",tid);if(!t)bad('Teacher not found',404);
   res.json({teacher:t,slots:ttSlots(),days:ttDays(),entries:ttRows('e.teacher_id=?',tid)});
@@ -909,6 +1021,212 @@ app.put('/api/timetable/class',admin,(req,res)=>{
     }
   })();
   log(req,'timetable.save',`${c}/${s} lessons=${rows.length}`);res.json({ok:1,lessons:rows.length});
+});
+
+// ======================= MARKS, PROGRESS, ADMISSIONS, STUDENT SEARCH =======================
+const MTYPES=['Weekly Test','Monthly Test','Send-up','Pre-board','Other'];
+const setting=(k,d)=>{const r=one('SELECT value v FROM settings WHERE key=?',k);return r?r.v:d};
+const passPct=()=>{const v=+setting('pass_pct','33');return v>0&&v<=100?v:33};
+const teaches=(uid,c,s,j)=>!!one('SELECT 1 FROM teaching WHERE teacher_id=? AND class_id=? AND section_id=? AND subject_id=?',uid,+c,+s,+j);
+const pct1=(o,t)=>t>0?Math.round(1000*o/t)/10:null;
+const markAuth=auth('admin','principal','teacher');
+const subjName=()=>new Map(q('SELECT id,name FROM subjects').map(r=>[r.id,r.name]));
+
+app.get('/api/marks/config',markAuth,(req,res)=>res.json({types:MTYPES,pass_pct:passPct(),adm_basis:setting('adm_basis','Send-up'),adm_max_fail:+setting('adm_max_fail','2')}));
+app.put('/api/marks/config',admin,(req,res)=>{
+  const b=req.body||{};
+  db.transaction(()=>{
+    if(b.pass_pct!==undefined){const v=+b.pass_pct;if(!(v>=1&&v<=100))bad('Pass percentage must be between 1 and 100');run("INSERT OR REPLACE INTO settings(key,value) VALUES('pass_pct',?)",String(v))}
+    if(b.adm_basis!==undefined){if(b.adm_basis!=='all'&&!MTYPES.includes(b.adm_basis))bad('Unknown exam type');run("INSERT OR REPLACE INTO settings(key,value) VALUES('adm_basis',?)",b.adm_basis)}
+    if(b.adm_max_fail!==undefined){const v=+b.adm_max_fail;if(!Number.isInteger(v)||v<0||v>20)bad('Number of failed papers must be a whole number from 0 to 20');run("INSERT OR REPLACE INTO settings(key,value) VALUES('adm_max_fail',?)",String(v))}
+  })();
+  log(req,'marks.config',JSON.stringify(b));res.json({ok:1});
+});
+
+const ASS_SQL=`SELECT a.id,a.title,a.type,a.class_id,a.section_id,a.subject_id,a.total,a.date,a.created_by,c.name class,s.name section,j.name subject,u.name teacher,
+  (SELECT COUNT(*) FROM students st JOIN users x ON x.id=st.user_id WHERE x.active=1 AND st.class_id=a.class_id AND st.section_id=a.section_id) students,
+  (SELECT COUNT(*) FROM marks m WHERE m.assessment_id=a.id AND (m.absent=1 OR m.obtained IS NOT NULL)) entered,
+  (SELECT COUNT(*) FROM marks m WHERE m.assessment_id=a.id AND m.absent=0 AND m.obtained IS NOT NULL) appeared,
+  (SELECT COUNT(*) FROM marks m WHERE m.assessment_id=a.id AND m.absent=0 AND m.obtained IS NOT NULL AND 100.0*m.obtained/a.total<?) failed,
+  (SELECT ROUND(AVG(100.0*m.obtained/a.total),1) FROM marks m WHERE m.assessment_id=a.id AND m.absent=0 AND m.obtained IS NOT NULL) avg
+  FROM assessments a JOIN classes c ON c.id=a.class_id JOIN sections s ON s.id=a.section_id JOIN subjects j ON j.id=a.subject_id LEFT JOIN users u ON u.id=a.created_by`;
+// teachers get only the classes/subjects they teach; admin and principal get everything
+const assOne=(id,u,write)=>{
+  const a=one(`${ASS_SQL} WHERE a.id=?`,passPct(),+id);if(!a)bad('Test not found',404);
+  if(u.role==='teacher'&&!teaches(u.id,a.class_id,a.section_id,a.subject_id))bad('This test belongs to a class or subject you do not teach',403);
+  if(write&&u.role==='principal')bad('The principal can view marks but not change them',403);
+  return a;
+};
+app.get('/api/marks/assessments',markAuth,(req,res)=>{
+  const w=[],p=[passPct()];
+  for(const k of['class_id','section_id','subject_id'])if(req.query[k]){w.push(`a.${k}=?`);p.push(+req.query[k])}
+  if(MTYPES.includes(req.query.type)){w.push('a.type=?');p.push(req.query.type)}
+  if(req.user.role==='teacher'){w.push('EXISTS(SELECT 1 FROM teaching t WHERE t.teacher_id=? AND t.class_id=a.class_id AND t.section_id=a.section_id AND t.subject_id=a.subject_id)');p.push(req.user.id)}
+  res.json(q(`${ASS_SQL} ${w.length?'WHERE '+w.join(' AND '):''} ORDER BY a.date DESC,a.id DESC LIMIT 500`,...p));
+});
+// the class/section/subject combinations the logged-in person may create tests for
+app.get('/api/marks/mine',auth('teacher','admin'),(req,res)=>res.json(req.user.role==='admin'
+  ?q(`SELECT t.class_id,t.section_id,t.subject_id,c.name class,s.name section,j.name subject FROM teaching t JOIN classes c ON c.id=t.class_id JOIN sections s ON s.id=t.section_id JOIN subjects j ON j.id=t.subject_id GROUP BY t.class_id,t.section_id,t.subject_id ORDER BY c.name,s.name,j.name`)
+  :q(`SELECT t.class_id,t.section_id,t.subject_id,c.name class,s.name section,j.name subject FROM teaching t JOIN classes c ON c.id=t.class_id JOIN sections s ON s.id=t.section_id JOIN subjects j ON j.id=t.subject_id WHERE t.teacher_id=? ORDER BY c.name,s.name,j.name`,req.user.id)));
+const cleanAss=b=>{
+  const type=String(b.type||'');if(!MTYPES.includes(type))bad('Choose the type of test');
+  const date=String(b.date||'');if(!DATE.test(date)||isNaN(new Date(date+'T00:00:00')))bad('Enter a valid date');
+  const total=Math.round(Number(b.total));if(!Number.isFinite(total)||total<1||total>1000)bad('Total marks must be a whole number from 1 to 1000');
+  const title=String(b.title||'').trim().slice(0,80)||`${type} – ${date}`;
+  return{type,date,total,title};
+};
+app.post('/api/marks/assessments',auth('teacher','admin'),(req,res)=>{
+  const o=cleanAss(req.body),c=+req.body.class_id,s=+req.body.section_id,j=+req.body.subject_id;
+  if(!c||!s||!j)bad('Select class, section and subject');section_ok(c,s);
+  if(j===DAILY||!one('SELECT 1 FROM subjects WHERE id=?',j))bad('Unknown subject');
+  if(req.user.role==='teacher'&&!teaches(req.user.id,c,s,j))bad('You can only add tests for the classes and subjects assigned to you',403);
+  const id=run('INSERT INTO assessments(title,type,class_id,section_id,subject_id,total,date,created_by) VALUES(?,?,?,?,?,?,?,?)',o.title,o.type,c,s,j,o.total,o.date,req.user.id).lastInsertRowid;
+  log(req,'marks.test_create',`${o.type} ${o.title} ${c}/${s}/${j}`);res.json({id});
+});
+app.put('/api/marks/assessments/:id',auth('teacher','admin'),(req,res)=>{
+  const a=assOne(req.params.id,req.user,1),o=cleanAss({...req.body,type:req.body.type||a.type});
+  const mx=one('SELECT MAX(obtained) m FROM marks WHERE assessment_id=?',a.id).m;
+  if(mx!=null&&mx>o.total)bad(`Total marks cannot be less than the highest marks already entered (${mx})`);
+  run('UPDATE assessments SET title=?,type=?,total=?,date=? WHERE id=?',o.title,o.type,o.total,o.date,a.id);
+  log(req,'marks.test_update',String(a.id));res.json({ok:1});
+});
+app.delete('/api/marks/assessments/:id',auth('teacher','admin'),(req,res)=>{
+  const a=assOne(req.params.id,req.user,1);run('DELETE FROM assessments WHERE id=?',a.id);log(req,'marks.test_delete',`${a.id} ${a.title}`);res.json({ok:1});
+});
+app.get('/api/marks/assessments/:id',markAuth,(req,res)=>{
+  const a=assOne(req.params.id,req.user);
+  const students=q(`SELECT u.id,u.name,st.roll_no,m.obtained,COALESCE(m.absent,0) absent FROM students st JOIN users u ON u.id=st.user_id LEFT JOIN marks m ON m.assessment_id=? AND m.student_id=u.id
+    WHERE u.active=1 AND st.class_id=? AND st.section_id=? ORDER BY st.roll_no+0,st.roll_no`,a.id,a.class_id,a.section_id);
+  res.json({assessment:a,pass_pct:passPct(),students});
+});
+app.put('/api/marks/assessments/:id/marks',auth('teacher','admin'),(req,res)=>{
+  const a=assOne(req.params.id,req.user,1),rows=req.body.rows;
+  if(!Array.isArray(rows)||rows.length>1000)bad('Nothing to save');
+  const inClass=new Set(q('SELECT user_id FROM students WHERE class_id=? AND section_id=?',a.class_id,a.section_id).map(r=>r.user_id));
+  db.transaction(()=>{for(const r of rows){
+    const sid=+r.student_id;if(!inClass.has(sid))bad('A student in the list is not in this class and section');
+    if(r.absent){run('INSERT INTO marks(assessment_id,student_id,obtained,absent) VALUES(?,?,NULL,1) ON CONFLICT(assessment_id,student_id) DO UPDATE SET obtained=NULL,absent=1',a.id,sid);continue}
+    if(r.obtained===null||r.obtained===undefined||String(r.obtained).trim()===''){run('DELETE FROM marks WHERE assessment_id=? AND student_id=?',a.id,sid);continue}
+    const v=Number(r.obtained);if(!Number.isFinite(v)||v<0||v>a.total)bad(`Marks must be between 0 and ${a.total}`);
+    run('INSERT INTO marks(assessment_id,student_id,obtained,absent) VALUES(?,?,?,0) ON CONFLICT(assessment_id,student_id) DO UPDATE SET obtained=excluded.obtained,absent=0',a.id,sid,Math.round(v*100)/100);
+  }})();
+  log(req,'marks.save',`${a.id} n=${rows.length}`);res.json({ok:1});
+});
+
+// ---- progress: one class (or one section) rolled up by subject and by student ----
+// A student's result in a subject = total marks obtained / total marks of all tests of that subject (optionally only one type of test).
+// A subject is "failed" when that percentage is below the pass percentage set by the admin. Absent and not-yet-entered marks are ignored.
+function progress(c,s,type,allow){
+  const pass=passPct(),names=subjName();
+  const stus=q(`SELECT u.id,u.name,st.roll_no,st.section_id,sc.name section FROM students st JOIN users u ON u.id=st.user_id JOIN sections sc ON sc.id=st.section_id
+    WHERE u.active=1 AND st.class_id=? AND (?=0 OR st.section_id=?) ORDER BY sc.name,st.roll_no+0,st.roll_no`,c,s,s);
+  const rows=q(`SELECT m.student_id sid,a.subject_id,a.section_id,m.obtained o,a.total t FROM marks m JOIN assessments a ON a.id=m.assessment_id
+    WHERE a.class_id=? AND (?=0 OR a.section_id=?) AND m.absent=0 AND m.obtained IS NOT NULL ${type?'AND a.type=?':''}`,c,s,s,...(type?[type]:[])).filter(r=>!allow||allow(r));
+  const by=new Map();
+  for(const r of rows){let m=by.get(r.sid);if(!m)by.set(r.sid,m=new Map());let x=m.get(r.subject_id);if(!x)m.set(r.subject_id,x={o:0,t:0});x.o+=r.o;x.t+=r.t}
+  const subStat=new Map();
+  const students=stus.map(u=>{
+    const m=by.get(u.id);if(!m)return{...u,has:0,subjects:[],pct:null,failed:0,failed_names:[]};
+    let O=0,T=0;const subjects=[];
+    for(const [j,x] of m){O+=x.o;T+=x.t;const p=pct1(x.o,x.t),f=p<pass;subjects.push({id:j,name:names.get(j)||'',obt:Math.round(x.o*100)/100,tot:x.t,pct:p,failed:f});
+      let ss=subStat.get(j);if(!ss)subStat.set(j,ss={id:j,name:names.get(j)||'',appeared:0,failed:0,sum:0});ss.appeared++;ss.sum+=p;if(f)ss.failed++}
+    subjects.sort((a,b)=>a.name.localeCompare(b.name));
+    return{...u,has:1,subjects,pct:pct1(O,T),failed:subjects.filter(x=>x.failed).length,failed_names:subjects.filter(x=>x.failed).map(x=>x.name)};
+  });
+  const withM=students.filter(x=>x.has),edges=[pass,...[50,60,70,80].filter(e=>e>pass)];
+  const bands=[{label:`Below ${pass}%`,min:0,max:pass,n:0},...edges.map((e,i)=>({label:i===edges.length-1?`${e}% and above`:`${e}–${edges[i+1]}%`,min:e,max:i===edges.length-1?100.001:edges[i+1],n:0}))];
+  for(const x of withM){const b=bands.find(b=>x.pct>=b.min&&x.pct<b.max);if(b)b.n++}
+  const failedAny=withM.filter(x=>x.failed>0).length;
+  return{pass_pct:pass,
+    summary:{students:students.length,with_marks:withM.length,failed_students:failedAny,passed_students:withM.length-failedAny,
+      pass_rate:withM.length?Math.round(1000*(withM.length-failedAny)/withM.length)/10:null,avg_pct:withM.length?Math.round(10*withM.reduce((a,x)=>a+x.pct,0)/withM.length)/10:null,bands},
+    subjects:[...subStat.values()].map(x=>({id:x.id,name:x.name,appeared:x.appeared,failed:x.failed,avg:Math.round(10*x.sum/x.appeared)/10})).sort((a,b)=>a.name.localeCompare(b.name)),
+    students};
+}
+app.get('/api/progress',markAuth,(req,res)=>{
+  const c=+req.query.class_id,s=+req.query.section_id||0,type=MTYPES.includes(req.query.type)?req.query.type:'';
+  if(!c||!one('SELECT 1 FROM classes WHERE id=?',c))bad('Select a class');if(s)section_ok(c,s);
+  let allow=null;
+  if(req.user.role==='teacher'){
+    const mine=new Set(q('SELECT section_id,subject_id FROM teaching WHERE teacher_id=? AND class_id=?',req.user.id,c).map(r=>r.section_id+'-'+r.subject_id));
+    if(!mine.size)bad('You do not teach this class',403);if(s&&![...mine].some(k=>k.startsWith(s+'-')))bad('You do not teach this section',403);
+    allow=r=>mine.has(r.section_id+'-'+r.subject_id);
+  }
+  const out=progress(c,s,type,allow);
+  if(req.user.role==='teacher'){const secs=new Set(q('SELECT section_id FROM teaching WHERE teacher_id=? AND class_id=?',req.user.id,c).map(r=>r.section_id));out.students=out.students.filter(x=>secs.has(x.section_id));out.summary.students=out.students.length}
+  res.json(out);
+});
+// every class/section on one page (admin, principal)
+app.get('/api/progress/overview',view,(req,res)=>{
+  const type=MTYPES.includes(req.query.type)?req.query.type:'';
+  res.json({pass_pct:passPct(),rows:q('SELECT s.id section_id,s.class_id,c.name class,s.name section FROM sections s JOIN classes c ON c.id=s.class_id ORDER BY c.name,s.name').map(r=>{
+    const p=progress(r.class_id,r.section_id,type,null);return{...r,students:p.summary.students,with_marks:p.summary.with_marks,failed_students:p.summary.failed_students,pass_rate:p.summary.pass_rate,avg_pct:p.summary.avg_pct,bands:p.summary.bands.map(b=>({label:b.label,n:b.n}))}})});
+});
+
+// ---- admissions: who is sent to the board and who is held back ----
+// Rule set by the admin: count the failed papers (subject-wise, using the chosen type of test, e.g. Send-up). A student with MORE failed
+// papers than the allowed number is held back. The admin can overrule single students.
+function admissions(c){
+  const basis=setting('adm_basis','Send-up'),max=+setting('adm_max_fail','2');
+  const p=progress(c,0,basis==='all'?'':basis,null),ov=new Map(q('SELECT student_id,decision,note FROM adm_override').map(r=>[r.student_id,r]));
+  const rows=p.students.map(x=>{
+    const auto=!x.has?'nomarks':x.failed>max?'withhold':'send',o=ov.get(x.id);
+    return{id:x.id,name:x.name,roll_no:x.roll_no,section:x.section,failed:x.failed,failed_names:x.failed_names,pct:x.pct,has:x.has,auto,override:o?o.decision:null,note:o?o.note:null,
+      final:o?(o.decision==='allow'?'send':'withhold'):auto};
+  });
+  const n=k=>rows.filter(r=>r.final===k).length;
+  return{basis,max_fail:max,pass_pct:p.pass_pct,rows,summary:{total:rows.length,send:n('send'),withhold:n('withhold'),nomarks:n('nomarks'),overrides:rows.filter(r=>r.override).length}};
+}
+app.get('/api/admissions',view,(req,res)=>{const c=+req.query.class_id;if(!c||!one('SELECT 1 FROM classes WHERE id=?',c))bad('Select a class');res.json(admissions(c))});
+app.put('/api/admissions/override',admin,(req,res)=>{
+  const sid=+req.body.student_id,d=req.body.decision;if(!one('SELECT 1 FROM students WHERE user_id=?',sid))bad('Student not found',404);
+  if(d==='auto'||d==null||d==='')run('DELETE FROM adm_override WHERE student_id=?',sid);
+  else if(d==='allow'||d==='withhold')run("INSERT INTO adm_override(student_id,decision,note,by_user) VALUES(?,?,?,?) ON CONFLICT(student_id) DO UPDATE SET decision=excluded.decision,note=excluded.note,by_user=excluded.by_user,at=datetime('now')",sid,d,String(req.body.note||'').trim().slice(0,200)||null,req.user.id);
+  else bad('Invalid decision');
+  log(req,'admission.override',`${sid} ${d}`);res.json({ok:1});
+});
+
+// ---- who has marked attendance (admin, principal) ----
+app.get('/api/attendance/status',view,(req,res)=>{
+  const date=req.query.date||today();if(!DATE.test(date)||date>today())bad('Pick today or an earlier date');
+  const rows=q(`SELECT s.id section_id,s.class_id,c.name class,s.name section,
+    (SELECT t.name FROM class_incharge i JOIN users t ON t.id=i.teacher_id WHERE i.class_id=s.class_id AND i.section_id=s.id) teacher,
+    (SELECT COUNT(*) FROM students st JOIN users u ON u.id=st.user_id WHERE u.active=1 AND st.class_id=s.class_id AND st.section_id=s.id) students,
+    (SELECT COUNT(*) FROM attendance a WHERE a.class_id=s.class_id AND a.section_id=s.id AND a.subject_id=? AND a.date=?) marked,
+    (SELECT COUNT(*) FROM attendance a WHERE a.class_id=s.class_id AND a.section_id=s.id AND a.subject_id=? AND a.date=? AND a.status='Present') present,
+    (SELECT COUNT(*) FROM attendance a WHERE a.class_id=s.class_id AND a.section_id=s.id AND a.subject_id=? AND a.date=? AND a.status='Absent') absent,
+    (SELECT COUNT(*) FROM attendance a WHERE a.class_id=s.class_id AND a.section_id=s.id AND a.subject_id=? AND a.date=? AND a.status='Leave') leave
+    FROM sections s JOIN classes c ON c.id=s.class_id ORDER BY c.name,s.name`,DAILY,date,DAILY,date,DAILY,date,DAILY,date);
+  res.json({date,rows:rows.map(r=>({...r,status:!r.students?'nostudents':!r.teacher?'noincharge':r.marked>=r.students?'marked':r.marked>0?'partial':'pending'}))});
+});
+
+// ---- student search + full profile (admin, principal) ----
+app.get('/api/students/search',view,(req,res)=>{
+  const t=String(req.query.q||'').trim().replace(/[%_\\]/g,'');if(!t)return res.json([]);
+  const like='%'+t+'%';
+  res.json(q(`SELECT u.id,u.name,u.username,u.active,st.roll_no,c.name class,s.name section FROM students st JOIN users u ON u.id=st.user_id JOIN classes c ON c.id=st.class_id JOIN sections s ON s.id=st.section_id
+    WHERE u.name LIKE ? OR st.roll_no LIKE ? OR u.username LIKE ? ORDER BY (st.roll_no=?) DESC,u.name LIMIT 30`,like,like,like,t));
+});
+app.get('/api/students/:id/profile',view,(req,res)=>{
+  const id=+req.params.id;
+  const st=one(`SELECT u.id,u.name,u.username,u.active,st.roll_no,st.class_id,st.section_id,c.name class,s.name section FROM students st JOIN users u ON u.id=st.user_id JOIN classes c ON c.id=st.class_id JOIN sections s ON s.id=st.section_id WHERE u.id=?`,id)||bad('Student not found',404);
+  const incharge=(one('SELECT t.name FROM class_incharge i JOIN users t ON t.id=i.teacher_id WHERE i.class_id=? AND i.section_id=?',st.class_id,st.section_id)||{}).name||null;
+  const pass=passPct();
+  const att={overall:one(`SELECT ${PCT} pct,COUNT(*) total FROM attendance a WHERE a.student_id=? AND a.subject_id=?`,id,DAILY),
+    counts:q('SELECT status,COUNT(*) n FROM attendance WHERE student_id=? AND subject_id=? GROUP BY status',id,DAILY),
+    monthly:q(`SELECT substr(a.date,1,7) m,${PCT} pct FROM attendance a WHERE a.student_id=? AND a.subject_id=? AND a.date>=? GROUP BY m ORDER BY m`,id,DAILY,sinceMonths(5)),
+    recent:q("SELECT date,status FROM attendance WHERE student_id=? AND subject_id=? AND status!='Present' ORDER BY date DESC LIMIT 15",id,DAILY),threshold:threshold()};
+  const tests=q(`SELECT a.id,a.title,a.type,a.date,j.name subject,a.total,m.obtained,m.absent FROM marks m JOIN assessments a ON a.id=m.assessment_id JOIN subjects j ON j.id=a.subject_id WHERE m.student_id=? ORDER BY a.date DESC,a.id DESC LIMIT 300`,id)
+    .map(t=>({...t,pct:t.absent||t.obtained==null?null:pct1(t.obtained,t.total)}));
+  const roll=rows=>{const m=new Map();for(const t of rows){if(t.absent||t.obtained==null)continue;const x=m.get(t.subject)||{o:0,t:0};x.o+=t.obtained;x.t+=t.total;m.set(t.subject,x)}
+    let O=0,T=0;const subjects=[...m].map(([name,x])=>{O+=x.o;T+=x.t;const p=pct1(x.o,x.t);return{name,pct:p,failed:p<pass}}).sort((a,b)=>a.name.localeCompare(b.name));
+    return{pct:T?pct1(O,T):null,subjects,failed:subjects.filter(x=>x.failed).map(x=>x.name)}};
+  const types=[...new Set(tests.map(t=>t.type))].sort((a,b)=>MTYPES.indexOf(a)-MTYPES.indexOf(b));
+  const marks={pass_pct:pass,overall:roll(tests),by_type:types.map(ty=>({type:ty,...roll(tests.filter(t=>t.type===ty))})),tests};
+  const fees=one(`SELECT COALESCE(SUM(amount),0) charged,COALESCE(SUM(paid),0) paid,COALESCE(SUM(amount-paid),0) outstanding FROM (${CHX}) WHERE student_id=?`,id);
+  const adm=admissions(st.class_id).rows.find(r=>r.id===id)||null;
+  res.json({student:st,incharge,attendance:att,marks,fees:{...fees,open:chList('student_id=? AND balance>0',[id],100).map(d=>({kind:d.kind,title:d.title,balance:d.balance,due_date:d.due_date}))},
+    admission:adm?{...adm,basis:setting('adm_basis','Send-up'),max_fail:+setting('adm_max_fail','2')}:null,pending_forms:myForms(id).filter(f=>f.open&&!f.data).length});
 });
 
 app.use('/api',(req,res)=>res.status(404).json({error:'Not found'}));
